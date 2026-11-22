@@ -44,6 +44,8 @@ def fake_hub(tmp_path, monkeypatch, subsets):
         pq.write_table(pa.Table.from_pylist(manifest), hub / s / "manifest.parquet")
         pq.write_table(pa.table({"video": [r["video"] for r in manifest], "label": [0] * len(manifest)}),
                        hub / s / "labels.parquet")
+        pq.write_table(pa.table({"video": [r["video"] for r in manifest], "x": [[0.5] * length] * len(manifest)}),
+                       hub / s / "hands.parquet")  # one value per frame
     files = [str(p.relative_to(hub)) for p in hub.rglob("*") if p.is_file()]
     monkeypatch.setattr(huggingface_hub.HfApi, "list_repo_files", lambda self, repo, repo_type: files)
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda repo, f, repo_type: str(hub / f))
@@ -93,6 +95,20 @@ def test_fetch_balanced_mix_reads_with_clip_dataset(tmp_path, monkeypatch):
         fetch("me/h2r-human", tmp_path / "out", hours=4)
     fetch("me/h2r-human", tmp_path / "only", subsets="small", hours=2)
     assert {r["subset"] for r in pq.read_table(tmp_path / "only" / "manifest.parquet").to_pylist()} == {"small"}
+
+
+def test_fetch_cuts_the_last_video(tmp_path, monkeypatch):
+    import pyarrow.parquet as pq
+
+    # 3 train + 3 val videos of 20 min at 1 fps; 1.5 h of 2 h = 45 min per split: 2 whole videos + 5 min of a third
+    fake_hub(tmp_path, monkeypatch, {"a": (3, 1200, 1)})
+    fetch("me/h2r-human", tmp_path / "out", hours=1.5)
+    m = pq.read_table(tmp_path / "out" / "manifest.parquet").to_pylist()
+    for split in ("train", "val"):
+        assert sorted(r["n_frames"] for r in m if r["split"] == split) == [300, 1200, 1200]
+    assert len(ClipDataset(tmp_path / "out", "train", clip_len=5)) == 2 * (1200 - 4) + (300 - 4)
+    hands = {r["video"]: len(r["x"]) for r in pq.read_table(tmp_path / "out" / "hands.parquet").to_pylist()}
+    assert hands == {r["video"]: r["n_frames"] for r in m}
 
 
 def test_fetch_refuses_mixed_frame_rates(tmp_path, monkeypatch):

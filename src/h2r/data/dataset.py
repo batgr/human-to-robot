@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import torch
 from PIL import Image
@@ -40,30 +41,42 @@ def allocate(available, hours):
 
 
 def select(manifest, share, seed, subset=""):
-    """Rows of a subset's manifest making up share (0-1) of each split: whole shards in a seeded order, the videos
-    of the last in a seeded order (extract shuffles the videos, a shard is a random sample). The same seed with a
-    larger share keeps the smaller selection"""
+    """Rows of a subset's manifest making up share (0-1) of the frames of each split: whole shards in a seeded order,
+    the videos of the last in a seeded order (extract shuffles the videos, a shard is a random sample), the last video
+    cut to its first frames (its row's n_frames lowered). The same seed with a larger share keeps the smaller
+    selection"""
     rank = lambda key: hashlib.md5(f"{seed}:{subset}/{key}".encode()).hexdigest()
     out = []
     for split in sorted({r["split"] for r in manifest}):
         rows = sorted((r for r in manifest if r["split"] == split), key=lambda r: (rank(r["shard"]), rank(r["video"])))
-        target, got = share * sum(r["n_frames"] for r in rows), 0
+        target, got = round(share * sum(r["n_frames"] for r in rows)), 0
         for r in rows:
             if got >= target:
                 break
-            out.append(r)
-            got += r["n_frames"]
+            out.append(r | {"n_frames": min(r["n_frames"], target - got)})
+            got += out[-1]["n_frames"]
     return out
+
+
+def keep(table, videos, cut):
+    """Rows of table for the kept videos; the lists of a video kept in part (cut: video -> (n, T)) cut to its first n
+    frames: per frame (T long) to n, per transition (T - 1) to n - 1"""
+    table = table.filter(pc.is_in(table["video"], pa.array(videos)))
+    if not cut.keys() & set(videos):
+        return table
+    trim = lambda r, n, t: {k: v[: n - (t - len(v))] if isinstance(v, list) else v for k, v in r.items()}
+    rows = [trim(r, *cut[r["video"]]) if r["video"] in cut else r for r in table.to_pylist()]
+    return pa.Table.from_pylist(rows, schema=table.schema)
 
 
 def fetch(repo, root, subsets=None, hours=None, seed=0):
     """Part of a Hub dataset of several subsets (<subset>/frames/, manifest.parquet, config.yaml, pushed by
     h2r data push with subset) into root, in ClipDataset's layout (frames/<split>-<subset>-NNNNN.parquet).
     subsets: a name, a list, or None = all of them. hours: total over the splits, split equally among the subsets
-    (allocate), each split taking the same share of a subset; None = everything. Only the shards needed are
-    downloaded. root/manifest.parquet gains a subset column; the subsets' other parquet files (labels, hands) are
-    filtered to the kept videos and concatenated. Once per root: fetch.yaml records the request"""
-    import pyarrow.compute as pc
+    (allocate), each split taking the same share of a subset (select: the last video of a split is cut to reach it);
+    None = everything. Only the shards needed are downloaded. root/manifest.parquet gains a subset column; the
+    subsets' other parquet files (labels, hands) are filtered to the kept videos (and frames) and concatenated. Once
+    per root: fetch.yaml records the request"""
     import yaml
     from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
@@ -99,17 +112,18 @@ def fetch(repo, root, subsets=None, hours=None, seed=0):
         {f"{s}/frames/{r['shard']}" for s in names for r in kept[s]}))
 
     (root / "frames").mkdir(parents=True, exist_ok=True)
-    manifest = []
+    manifest, cut = [], {}  # cut: subset -> {video kept in part: (frames kept, frames)}
     for s in names:
+        full = {r["video"]: r["n_frames"] for r in manifests[s]}
+        cut[s] = {r["video"]: (r["n_frames"], full[r["video"]]) for r in kept[s] if r["n_frames"] < full[r["video"]]}
         for shard in sorted({r["shard"] for r in kept[s]}):
             videos = [r["video"] for r in kept[s] if r["shard"] == shard]
             name = shard.replace("-", f"-{s}-", 1)  # train-00003 -> train-<subset>-00003
             path = tmp / s / "frames" / shard
-            if len(videos) == sum(r["shard"] == shard for r in manifests[s]):
+            if len(videos) == sum(r["shard"] == shard for r in manifests[s]) and not cut[s].keys() & set(videos):
                 path.replace(root / "frames" / name)
             else:  # the last shard of a split, trimmed
-                table = pq.read_table(path)
-                pq.write_table(table.filter(pc.is_in(table["video"], pa.array(videos))), root / "frames" / name)
+                pq.write_table(keep(pq.read_table(path), videos, cut[s]), root / "frames" / name)
             manifest += [{"subset": s, "video": r["video"], "split": r["split"], "n_frames": r["n_frames"],
                           "shard": name} for r in kept[s] if r["shard"] == shard]
     pq.write_table(pa.Table.from_pylist(manifest), root / "manifest.parquet")
@@ -118,8 +132,7 @@ def fetch(repo, root, subsets=None, hours=None, seed=0):
         for s in names:
             if (tmp / s / extra).exists():
                 t = pq.read_table(tmp / s / extra)
-                videos = pa.array([r["video"] for r in kept[s]])
-                tables.append(t.filter(pc.is_in(t["video"], videos)) if "video" in t.column_names else t)
+                tables.append(keep(t, [r["video"] for r in kept[s]], cut[s]) if "video" in t.column_names else t)
         pq.write_table(pa.concat_tables(tables, promote_options="default"), root / extra)
     shutil.rmtree(tmp)
 
