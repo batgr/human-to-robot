@@ -62,7 +62,7 @@ def tiny_runs(tmp_path):
         "projector": {"hidden_dim": 32, "output_dim": D},
         "predictor": {"input_dim": D, "hidden_dim": D, "cond_dim": Z, "depth": 1, "heads": 2, "dim_head": 8, "mlp_dim": 32},
         "pred_proj": {"input_dim": D, "hidden_dim": 32, "output_dim": D},
-        "idm": {"dim": D, "z_dim": Z, "depth": 1, "heads": 2},
+        "idm": {"dim": D, "z_dim": Z, "heads": 2},
     }
     wm = tmp_path / "wm-tiny"
     wm.mkdir()

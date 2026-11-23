@@ -27,5 +27,4 @@ pred_proj:
 idm:
   dim: *D
   z_dim: *Z
-  depth: 2
   heads: 4

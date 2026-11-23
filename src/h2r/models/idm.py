@@ -4,7 +4,7 @@ import torch
 from einops import rearrange
 from torch import nn
 
-from h2r.models.module import CrossBlock, Transformer
+from h2r.models.module import CrossBlock
 
 
 class IDM(nn.Module):
@@ -15,7 +15,6 @@ class IDM(nn.Module):
         *,
         dim,
         z_dim=None,
-        depth=2,
         heads=4,
         dim_head=None,
         mlp_dim=None,
@@ -25,7 +24,6 @@ class IDM(nn.Module):
         mlp_dim = mlp_dim or 4 * dim
         z_dim = z_dim or dim
 
-        self.transformer = Transformer(dim, dim, dim, depth, heads, dim_head, mlp_dim)
         self.query = nn.Parameter(torch.randn(1, 1, dim) * 0.02)
         self.readout = CrossBlock(dim, heads, dim_head, mlp_dim)
         self.norm = nn.LayerNorm(dim)
@@ -49,9 +47,8 @@ class IDM(nn.Module):
         b = emb.size(0)
         x = torch.stack([emb[:, :-1], emb[:, 1:]], dim=2)  # pairs (t, t+1): (B, T-1, 2, D)
         x = rearrange(x, "b t n d -> (b t) n d")
-        x = self.transformer(x, causal=False)  # joint attention, frames 0 / 1
         query = self.query.expand(x.size(0), -1, -1)
-        h = self.readout(query, x)[:, 0]  # query at frame index 2
+        h = self.readout(query, x)[:, 0]  # the query (frame index 2) reads s_t and s_t+1 directly
 
         mu, logvar = self.head(self.norm(h)).chunk(2, dim=-1)
         logvar = logvar.clamp(-10, 10)
