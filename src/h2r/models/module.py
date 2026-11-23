@@ -169,8 +169,8 @@ class Block(nn.Module):
 
         self.attn = Attention(dim, heads=heads, dim_head=dim_head, dropout=dropout)
         self.mlp = FeedForward(dim, mlp_dim, dropout=dropout)
-        self.norm1 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
-        self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
+        self.norm1 = nn.LayerNorm(dim, eps=1e-6)  # no adaLN here: the norms learn their own gain and bias
+        self.norm2 = nn.LayerNorm(dim, eps=1e-6)
 
     def forward(self, x, causal=True):
         x = x + self.attn(self.norm1(x), causal=causal)
