@@ -13,9 +13,9 @@ predictor:
   hidden_dim: *D
   cond_dim: *Z
   depth: 6
-  heads: 16
-  dim_head: 64
-  mlp_dim: 2048
+  heads: 3
+  dim_head: 64 # heads * dim_head = D, as in a standard transformer
+  mlp_dim: 768 # 4 * D
   dropout: 0.0 # every diagnostics run E1-E12 trained without dropout (LeWM: 0.1)
   emb_dropout: 0.0
 
