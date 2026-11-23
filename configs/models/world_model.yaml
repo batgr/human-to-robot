@@ -5,7 +5,7 @@ history_size: 2 # W_p: states the predictor sees when unrolling at planning time
 encoder: configs/models/encoders/vit_tiny.yaml # or dinov2_small.yaml (frozen)
 
 projector: # MLP on the encoder's CLS token, input_dim: the encoder dim
-  mlp_ratio: 4 # hidden = 4 * input_dim (LeWM: 2048)
+  hidden_dim: 768 # fixed, 4 * D (LeWM: 2048)
   output_dim: *D
 
 predictor:
@@ -21,7 +21,7 @@ predictor:
 
 pred_proj:
   input_dim: *D
-  mlp_ratio: 4 # LeWM: 2048
+  hidden_dim: 768 # fixed, 4 * D (LeWM: 2048)
   output_dim: *D
 
 idm:

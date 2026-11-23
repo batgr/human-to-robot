@@ -59,9 +59,9 @@ def tiny_runs(tmp_path):
     model_cfg = {
         "history_size": 2,
         "encoder": {"type": "vit", "image_size": 28, "patch_size": 14, "dim": 16, "depth": 1, "heads": 2},
-        "projector": {"mlp_ratio": 2, "output_dim": D},
+        "projector": {"hidden_dim": 32, "output_dim": D},
         "predictor": {"input_dim": D, "hidden_dim": D, "cond_dim": Z, "depth": 1, "heads": 2, "dim_head": 8, "mlp_ratio": 2},
-        "pred_proj": {"input_dim": D, "mlp_ratio": 2, "output_dim": D},
+        "pred_proj": {"input_dim": D, "hidden_dim": 32, "output_dim": D},
         "idm": {"dim": D, "z_dim": Z, "heads": 2},
     }
     wm = tmp_path / "wm-tiny"

@@ -254,13 +254,12 @@ class MLP(nn.Module):
     def __init__(
         self,
         input_dim,
-        mlp_ratio=4,
+        hidden_dim,
         output_dim=None,
         norm_fn=nn.BatchNorm1d,
         act_fn=nn.GELU,
     ):
         super().__init__()
-        hidden_dim = mlp_ratio * input_dim
         norm_fn = norm_fn(hidden_dim)
         self.net = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
