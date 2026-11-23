@@ -61,7 +61,6 @@ class FeedForward(nn.Module):
     def __init__(self, dim, hidden_dim, dropout=0.0):
         super().__init__()
         self.net = nn.Sequential(
-            nn.LayerNorm(dim),
             nn.Linear(dim, hidden_dim),
             nn.GELU(),
             nn.Dropout(dropout),
@@ -82,7 +81,6 @@ class Attention(nn.Module):
         project_out = not (heads == 1 and dim_head == dim)
         self.heads = heads
         self.dropout = dropout
-        self.norm = nn.LayerNorm(dim)
         self.to_qkv = nn.Linear(dim, inner_dim * 3, bias=False)
         self.to_out = (
             nn.Sequential(nn.Linear(inner_dim, dim), nn.Dropout(dropout))
@@ -92,9 +90,8 @@ class Attention(nn.Module):
 
     def forward(self, x, causal=True):
         """
-        x : (B, T, D), one state per frame
+        x : (B, T, D), one state per frame, already normalized by the block
         """
-        x = self.norm(x)
         drop = self.dropout if self.training else 0.0
         qkv = self.to_qkv(x).chunk(3, dim=-1)  # q, k, v: (B, heads, T, dim_head)
         q, k, v = (rearrange(t, "b t (h d) -> b h t d", h=self.heads) for t in qkv)
@@ -189,10 +186,11 @@ class CrossBlock(nn.Module):
 
         self.attn = CrossAttention(dim, heads=heads, dim_head=dim_head, dropout=dropout)
         self.mlp = FeedForward(dim, mlp_dim, dropout=dropout)
+        self.norm = nn.LayerNorm(dim)
 
     def forward(self, x, context):
         x = x + self.attn(x, context)
-        x = x + self.mlp(x)
+        x = x + self.mlp(self.norm(x))
         return x
 
 
