@@ -4,11 +4,12 @@ history_size: 2
 encoder: configs/models/encoders/vit.yaml
 
 projector:
-  hidden_dim: 768
+  hidden_dim: 2048
   output_dim: *D
 
 predictor:
   dim: *D
+  num_frames: 7
   cond_dim: *Z
   depth: 6
   heads: 3
@@ -19,7 +20,7 @@ predictor:
 
 pred_proj:
   input_dim: *D
-  hidden_dim: 768
+  hidden_dim: 2048
   output_dim: *D
 
 idm:

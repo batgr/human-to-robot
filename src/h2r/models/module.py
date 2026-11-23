@@ -11,21 +11,6 @@ def modulate(x, shift, scale):
     return x * (1 + scale) + shift
 
 
-def rope(x, pos, base=1000):
-    """
-    Rotary position embedding
-    x : (B, heads, L, dim_head)
-    pos : (L,) position of each token
-    """
-    d = x.shape[-1]
-    theta = base ** (-torch.arange(0, d, 2, device=x.device) / d)
-
-    ang = pos[:, None] * theta  # (L, d/2)
-    cos, sin = ang.cos(), ang.sin()
-    x1, x2 = x[..., 0::2], x[..., 1::2]
-    return torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), -1).flatten(-2)
-
-
 class SIGReg(torch.nn.Module):
     """Sketch Isotropic Gaussian Regularizer (single-GPU!)"""
 
@@ -95,8 +80,6 @@ class Attention(nn.Module):
         drop = self.dropout if self.training else 0.0
         qkv = self.to_qkv(x).chunk(3, dim=-1)  # q, k, v: (B, heads, T, dim_head)
         q, k, v = (rearrange(t, "b t (h d) -> b h t d", h=self.heads) for t in qkv)
-        frame = torch.arange(x.size(1), device=x.device)  # frame index
-        q, k = rope(q, frame), rope(k, frame)  # ours: LeWM has no RoPE (learned positions in ARPredictor)
         out = F.scaled_dot_product_attention(q, k, v, dropout_p=drop, is_causal=causal)
         out = rearrange(out, "b h t d -> b t (h d)")
         return self.to_out(out)
@@ -118,7 +101,7 @@ class CrossAttention(nn.Module):
 
     def forward(self, x, context):
         """
-        x : (B, Lq, D) queries, placed right after the last context frame
+        x : (B, Lq, D) queries
         context : (B, L, D), one state per frame
         """
         drop = self.dropout if self.training else 0.0
@@ -127,9 +110,6 @@ class CrossAttention(nn.Module):
         q, k, v = (
             rearrange(t, "b t (h d) -> b h t d", h=self.heads) for t in (q, k, v)
         )
-        frame = torch.arange(context.size(1), device=x.device)  # frame index of the context
-        q_frame = frame.new_full((x.size(1),), context.size(1))  # queries come after the context
-        q, k = rope(q, q_frame), rope(k, frame)
         out = F.scaled_dot_product_attention(q, k, v, dropout_p=drop)
         out = rearrange(out, "b h t d -> b t (h d)")
         return self.to_out(out)
@@ -267,6 +247,7 @@ class ARPredictor(nn.Module):
         self,
         *,
         dim,
+        num_frames,
         depth,
         heads,
         dim_head=64,
@@ -276,6 +257,7 @@ class ARPredictor(nn.Module):
         cond_dim=None,
     ):
         super().__init__()
+        self.pos_embedding = nn.Parameter(torch.randn(1, num_frames, dim))  # learned positions, as in LeWM
         self.dropout = nn.Dropout(emb_dropout)
         self.transformer = Transformer(
             dim,
@@ -290,7 +272,8 @@ class ARPredictor(nn.Module):
 
     def forward(self, x, c):
         """
-        x: (B, T, d) states (time positions by RoPE)
+        x: (B, T, d) states, T <= num_frames
         c: (B, T, cond_dim) latent actions
         """
+        x = x + self.pos_embedding[:, : x.size(1)]
         return self.transformer(self.dropout(x), c)

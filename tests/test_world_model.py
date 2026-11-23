@@ -70,7 +70,7 @@ def tiny_wm_cfg(tmp_path):
         "embed_dim": D, "latent_action_dim": Z, "history_size": 2,
         "encoder": {"type": "vit", "image_size": 28, "patch_size": 14, "dim": 16, "depth": 1, "heads": 2},
         "projector": {"hidden_dim": 32, "output_dim": D},
-        "predictor": {"dim": D, "cond_dim": Z, "depth": 1, "heads": 2, "dim_head": 8, "mlp_ratio": 2},
+        "predictor": {"dim": D, "num_frames": 8, "cond_dim": Z, "depth": 1, "heads": 2, "dim_head": 8, "mlp_ratio": 2},
         "pred_proj": {"input_dim": D, "hidden_dim": 32, "output_dim": D},
         "idm": {"dim": D, "z_dim": Z, "heads": 2},
     }
