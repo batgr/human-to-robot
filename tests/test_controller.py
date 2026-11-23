@@ -57,7 +57,7 @@ def test_deterministic(ctrl):
 def test_drives_the_predictor(ctrl):
     """z_hat replaces the IDM's z in the predictor"""
     ctrl = trained(ctrl)
-    predictor = ARPredictor(depth=1, heads=2, mlp_ratio=2, input_dim=D, hidden_dim=D, dim_head=16)
+    predictor = ARPredictor(depth=1, heads=2, mlp_ratio=2, dim=D, dim_head=16)
     emb = torch.randn(2, 3, D)
     assert predictor(emb, ctrl(torch.randn(2, 3, A), emb)).shape == (2, 3, D)
 

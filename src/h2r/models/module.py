@@ -199,9 +199,7 @@ class Transformer(nn.Module):
 
     def __init__(
         self,
-        input_dim,
-        hidden_dim,
-        output_dim,
+        dim,
         depth,
         heads,
         dim_head,
@@ -211,41 +209,28 @@ class Transformer(nn.Module):
         cond_dim=None,
     ):
         super().__init__()
-        cond_dim = cond_dim or input_dim
-        self.norm = nn.LayerNorm(hidden_dim)
+        cond_dim = cond_dim or dim
+        self.norm = nn.LayerNorm(dim)
         self.layers = nn.ModuleList([])
 
-        self.input_proj = (
-            nn.Linear(input_dim, hidden_dim)
-            if input_dim != hidden_dim
-            else nn.Identity()
-        )
-
         self.cond_proj = (
-            nn.Linear(cond_dim, hidden_dim) if cond_dim != hidden_dim else nn.Identity()
-        )
-
-        self.output_proj = (
-            nn.Linear(hidden_dim, output_dim)
-            if hidden_dim != output_dim
-            else nn.Identity()
+            nn.Linear(cond_dim, dim) if cond_dim != dim else nn.Identity()
         )
 
         for _ in range(depth):
             self.layers.append(
-                block_class(hidden_dim, heads, dim_head, mlp_ratio * hidden_dim, dropout)
+                block_class(dim, heads, dim_head, mlp_ratio * dim, dropout)
             )
         self.conditional = (
             block_class is ConditionalBlock
         )  # AdaLN blocks read c, the others a causal flag
 
     def forward(self, x, c=None, causal=True):
-        x = self.input_proj(x)
         if self.conditional:
             c = self.cond_proj(c)
         for block in self.layers:
             x = block(x, c) if self.conditional else block(x, causal)
-        return self.output_proj(self.norm(x))
+        return self.norm(x)
 
 
 class MLP(nn.Module):
@@ -281,11 +266,9 @@ class ARPredictor(nn.Module):
     def __init__(
         self,
         *,
+        dim,
         depth,
         heads,
-        input_dim,
-        hidden_dim,
-        output_dim=None,
         dim_head=64,
         mlp_ratio=4,
         dropout=0.0,
@@ -295,9 +278,7 @@ class ARPredictor(nn.Module):
         super().__init__()
         self.dropout = nn.Dropout(emb_dropout)
         self.transformer = Transformer(
-            input_dim,
-            hidden_dim,
-            output_dim or input_dim,
+            dim,
             depth,
             heads,
             dim_head,
