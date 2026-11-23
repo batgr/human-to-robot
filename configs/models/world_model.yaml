@@ -5,7 +5,7 @@ history_size: 2 # W_p: states the predictor sees when unrolling at planning time
 encoder: configs/models/encoders/vit_tiny.yaml # or dinov2_small.yaml (frozen)
 
 projector: # MLP on the encoder's CLS token, input_dim: the encoder dim
-  hidden_dim: 2048
+  mlp_ratio: 4 # hidden = 4 * input_dim (LeWM: 2048)
   output_dim: *D
 
 predictor:
@@ -15,16 +15,17 @@ predictor:
   depth: 6
   heads: 3
   dim_head: 64 # heads * dim_head = D, as in a standard transformer
-  mlp_dim: 768 # 4 * D
+  mlp_ratio: 4 # MLP hidden = 4 * hidden_dim
   dropout: 0.0 # every diagnostics run E1-E12 trained without dropout (LeWM: 0.1)
   emb_dropout: 0.0
 
 pred_proj:
   input_dim: *D
-  hidden_dim: 2048
+  mlp_ratio: 4 # LeWM: 2048
   output_dim: *D
 
 idm:
   dim: *D
   z_dim: *Z
   heads: 4
+  mlp_ratio: 4

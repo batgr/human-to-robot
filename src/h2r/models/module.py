@@ -205,7 +205,7 @@ class Transformer(nn.Module):
         depth,
         heads,
         dim_head,
-        mlp_dim,
+        mlp_ratio,
         dropout=0.0,
         block_class=Block,
         cond_dim=None,
@@ -233,7 +233,7 @@ class Transformer(nn.Module):
 
         for _ in range(depth):
             self.layers.append(
-                block_class(hidden_dim, heads, dim_head, mlp_dim, dropout)
+                block_class(hidden_dim, heads, dim_head, mlp_ratio * hidden_dim, dropout)
             )
         self.conditional = (
             block_class is ConditionalBlock
@@ -254,12 +254,13 @@ class MLP(nn.Module):
     def __init__(
         self,
         input_dim,
-        hidden_dim,
+        mlp_ratio=4,
         output_dim=None,
         norm_fn=nn.BatchNorm1d,
         act_fn=nn.GELU,
     ):
         super().__init__()
+        hidden_dim = mlp_ratio * input_dim
         norm_fn = norm_fn(hidden_dim)
         self.net = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
@@ -283,11 +284,11 @@ class ARPredictor(nn.Module):
         *,
         depth,
         heads,
-        mlp_dim,
         input_dim,
         hidden_dim,
         output_dim=None,
         dim_head=64,
+        mlp_ratio=4,
         dropout=0.0,
         emb_dropout=0.0,
         cond_dim=None,
@@ -301,7 +302,7 @@ class ARPredictor(nn.Module):
             depth,
             heads,
             dim_head,
-            mlp_dim,
+            mlp_ratio,
             dropout,
             block_class=ConditionalBlock,
             cond_dim=cond_dim,

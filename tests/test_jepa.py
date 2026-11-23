@@ -9,7 +9,7 @@ def small_model():
 
     torch.manual_seed(0)
     D = 16
-    model = JEPA(None, ARPredictor(depth=1, heads=2, mlp_dim=32, input_dim=D, hidden_dim=D, dim_head=8),
+    model = JEPA(None, ARPredictor(depth=1, heads=2, mlp_ratio=2, input_dim=D, hidden_dim=D, dim_head=8),
                  IDM(dim=D)).eval()
     for block in model.predictor.transformer.layers:
         torch.nn.init.normal_(block.adaLN_modulation[-1].weight, std=0.1)
@@ -70,7 +70,7 @@ def test_latent_actions_smaller_than_the_state():
 
     D, Z = 16, 4
     idm = IDM(dim=D, z_dim=Z)
-    predictor = ARPredictor(depth=1, heads=2, mlp_dim=32, input_dim=D, hidden_dim=D, dim_head=8, cond_dim=Z)
+    predictor = ARPredictor(depth=1, heads=2, mlp_ratio=2, input_dim=D, hidden_dim=D, dim_head=8, cond_dim=Z)
     emb = torch.randn(2, 5, D)
     z, _ = idm(emb)
     assert z.shape == (2, 4, Z)

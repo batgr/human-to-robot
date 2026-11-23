@@ -17,15 +17,14 @@ class IDM(nn.Module):
         z_dim=None,
         heads=4,
         dim_head=None,
-        mlp_dim=None,
+        mlp_ratio=4,
     ):
         super().__init__()
         dim_head = dim_head or dim // heads
-        mlp_dim = mlp_dim or 4 * dim
         z_dim = z_dim or dim
 
         self.query = nn.Parameter(torch.randn(1, 1, dim) * 0.02)
-        self.readout = CrossBlock(dim, heads, dim_head, mlp_dim)
+        self.readout = CrossBlock(dim, heads, dim_head, mlp_ratio * dim)
         self.norm = nn.LayerNorm(dim)
         self.head = nn.Linear(dim, 2 * z_dim)  # z_dim < dim: a bottleneck on top of the KL
 
