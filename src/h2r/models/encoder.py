@@ -35,9 +35,8 @@ class FrozenEncoder(nn.Module):
 
 
 class ViTEncoder(nn.Module):
-    """ViT trained from scratch with the world model, as in LeWorldModel (ViT-tiny, patch 14)"""
 
-    def __init__(self, image_size, patch_size, dim, depth, heads):
+    def __init__(self, image_size, patch_size, dim, depth, heads, mlp_ratio=4):
         super().__init__()
         config = ViTConfig(
             image_size=image_size,
@@ -45,7 +44,7 @@ class ViTEncoder(nn.Module):
             hidden_size=dim,
             num_hidden_layers=depth,
             num_attention_heads=heads,
-            intermediate_size=4 * dim,
+            intermediate_size=mlp_ratio * dim,
         )
         self.model = ViTModel(config, add_pooling_layer=False)
         self.register_buffer(

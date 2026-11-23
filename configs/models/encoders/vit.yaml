@@ -1,0 +1,8 @@
+# Default: vit tiny
+type: vit
+image_size: 224
+patch_size: 14
+dim: 192
+depth: 12
+heads: 3
+mlp_ratio: 4
