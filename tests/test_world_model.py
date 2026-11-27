@@ -1,3 +1,4 @@
+import contextlib
 from pathlib import Path
 
 import pyarrow as pa
@@ -74,6 +75,7 @@ def tiny_wm_cfg(tmp_path):
     }
     cfg["data"] |= {"processed_dir": str(tmp_path / "data")}
     cfg["loss"] |= {"rollout_steps": 2, "rollout_from": 5, "rollout_context": 2}
+    cfg["wandb"] = cfg["wandb"] | {"enabled": False}  # never a real W&B run from the tests
     cfg |= {"clip_len": 4, "stride": 1, "output_dir": str(tmp_path / "out"), "precision": "fp32", "batch_size": 4, "num_workers": 0,
             "iterations": 6, "log_every": 2, "eval_every": 2, "save_every": 2}
     return cfg
@@ -111,7 +113,7 @@ def test_train_world_model_and_resume(tiny_wm_cfg):
 
     train(tiny_wm_cfg | {"iterations": 4, "save_every": 1})  # checkpoints between the evaluations too
     run = next(Path(tiny_wm_cfg["output_dir"]).iterdir())
-    assert {"best.pt", "last.pt", "metrics.jsonl", "config.yaml"} | {f"step-{i}.pt" for i in range(1, 5)} <= {p.name for p in run.iterdir()}
+    assert {"best.pt", "last.pt", "metrics.jsonl", "config.yaml"} | {f"step-{i}.pt" for i in range(5)} <= {p.name for p in run.iterdir()}
     assert [json.loads(line)["step"] for line in open(run / "metrics.jsonl")] == [2, 2, 4, 4]  # train and val lines
 
     with open(run / "metrics.jsonl", "a") as f:  # as if the run had logged step 5 then crashed before saving
@@ -138,3 +140,41 @@ def test_train_world_model_and_resume(tiny_wm_cfg):
     (data / "train-extra.parquet").write_bytes((data / "train-00000.parquet").read_bytes())
     with pytest.raises(ValueError, match="dataset changed"):
         train({"resume": str(run)})
+
+
+def test_gradient_shares_leaves_batchnorm_statistics_alone(tiny_wm_cfg):
+    """The diagnostic runs in train mode right before best.pt / last.pt are written: it must not move the running stats"""
+    from h2r.models.jepa import build_model
+    from h2r.models.module import SIGReg
+    from h2r.training.world_model import gradient_shares
+
+    cfg = tiny_wm_cfg
+    model = build_model(cfg["model"] | {"predictor": cfg["model"]["predictor"] | {"num_frames": cfg["clip_len"] - 1}})
+    before = {n: b.clone() for n, b in model.named_buffers()}
+    assert any("running_mean" in n for n in before)
+    gradient_shares(model.train(), SIGReg(), torch.randint(0, 256, (4, cfg["clip_len"], 3, 28, 28)).float(), cfg,
+                    contextlib.nullcontext())
+    for n, b in model.named_buffers():
+        assert torch.equal(b, before[n]), n
+
+
+def test_resume_replays_the_batches_of_an_uninterrupted_run(tiny_wm_cfg):
+    """Stopped at step 3 (mid-epoch: 6 clips, batch 4 -> 1 batch per epoch is too short, so batch 2 -> 3 per epoch)
+    then resumed: same weights at step 6 as a run that never stopped"""
+    from h2r.training.world_model import train
+
+    cfg = tiny_wm_cfg | {"batch_size": 2, "iterations": 6, "eval_every": 3, "save_every": 0}
+    train(cfg | {"output_dir": cfg["output_dir"] + "/continuous"})
+    train(cfg | {"output_dir": cfg["output_dir"] + "/stopped", "iterations": 4})  # last.pt at step 3 (eval), then 4
+    stopped = next(Path(cfg["output_dir"] + "/stopped").iterdir())
+    import yaml
+    saved = yaml.safe_load(open(stopped / "config.yaml"))
+    ckpt = torch.load(stopped / "last.pt", weights_only=False)
+    assert ckpt["step"] == 4
+    yaml.safe_dump(saved | {"iterations": 6}, open(stopped / "config.yaml", "w"))
+    train({"resume": str(stopped)})
+    continuous = next(Path(cfg["output_dir"] + "/continuous").iterdir())
+    a = torch.load(continuous / "last.pt", weights_only=False)["model"]
+    b = torch.load(stopped / "last.pt", weights_only=False)["model"]
+    for k in a:
+        torch.testing.assert_close(a[k], b[k], msg=k)

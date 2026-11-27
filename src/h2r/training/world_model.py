@@ -10,6 +10,7 @@ from h2r.metrics.latent_actions import LatentActions
 from h2r.metrics.prediction import PredictionQuality, PredictorInternals, RolloutError
 from h2r.metrics.representation import RepresentationHealth
 from h2r.training.utils import (
+    EpochSampler,
     build_optimizer,
     flops,
     forever,
@@ -18,8 +19,10 @@ from h2r.training.utils import (
     optimizer_step,
     progress,
     resume,
+    rng_state,
     save_checkpoint,
     save_last,
+    set_rng_state,
     setup,
     trainable_state,
     update_ratios,
@@ -44,7 +47,7 @@ def build_loaders(cfg, device, root=None):
         pin_memory=device.type == "cuda",
         persistent_workers=cfg["num_workers"] > 0,
     )
-    train = DataLoader(ds_train, shuffle=True, drop_last=True, **args)
+    train = DataLoader(ds_train, sampler=EpochSampler(len(ds_train), cfg["batch_size"], cfg["seed"]), drop_last=True, **args)
     val = train_eval = None
     val_root = validation_root(cfg, root)
     if shards(val_root, "val"):
@@ -94,8 +97,7 @@ def train(cfg):
             raise ValueError("the validation dataset changed since this run was saved")
         cfg = cfg | {"val_dataset": val_dataset}
     train_loader, val_loader, train_eval_loader = build_loaders(cfg, device, root)
-    train_iter = forever(train_loader)
-    train_clips = next(iter(train_loader))  # fixed training batch, for gradient_shares
+    train_clips = next(iter(train_loader))  # fixed training batch (the first of epoch 0), for gradient_shares
 
     # one learned position per state the predictor reads: the clip_len - 1 states of a clip, set here so they never disagree
     predictor = cfg["model"]["predictor"] | {"num_frames": cfg["clip_len"] - 1}
@@ -105,9 +107,7 @@ def train(cfg):
     opt, sched = build_optimizer(model, cfg["optim"], cfg["iterations"])
 
     best_metric = cfg.get("best_metric", "val/total")
-    start, best = 1, float("inf")  
-    if cfg["resume"]:
-        start, best = resume(run_dir, model, opt, sched, device)
+    start, best = 1, float("inf")
     clip = train_clips[:1].to("meta")
     forward = flops(model, lambda m: m.predict((emb := m.encode(clip))[:, :-1], m.idm(emb)[0]))
     step_flops = flops(model, lambda m: losses(m, SIGReg().to("meta"), m.encode(clip), cfg)["loss"].backward())
@@ -115,6 +115,11 @@ def train(cfg):
     cfg = cfg | {"compute": {"forward_gflops_per_clip": forward / 1e9, "step_gflops_per_clip": step_flops / 1e9,
                              "total_flops": float(total)}}
     run_dir, wandb_run = open_run(cfg, cfg["resume"])
+    if cfg["resume"]:  # last, so that nothing above draws from the restored generators
+        start, best = resume(run_dir, model, opt, sched, device)
+    elif cfg.get("save_every"):  # the initial weights, step 0 of the run's own curves
+        save_checkpoint(run_dir / "step-0.pt", model=trainable_state(model), step=0)
+    train_iter = forever(train_loader, start)  # the batches a run that never stopped would see from this step
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"run: {run_dir} | device: {device} | trainable params: {n_params}")
     print(f"per clip: {forward / 1e9:.1f} GFLOPs forward, {step_flops / 1e9:.1f} per training step | run: {total:.2e} FLOPs")
@@ -122,7 +127,7 @@ def train(cfg):
     model.train()
     sums, data_time, t0 = {}, 0.0, time.time()
     teacher_forcing = {**cfg, "loss": {**cfg["loss"], "rollout_steps": 1}}
-    epoch_steps = len(train_loader)
+    epoch_steps = train_loader.sampler.n // cfg["batch_size"]  # whole batches per epoch (the sampler skips some on resume)
     rollout_from = cfg["loss"]["rollout_from"]  # first step of the k-step loss
     
 
@@ -150,6 +155,7 @@ def train(cfg):
 
         if step % cfg["eval_every"] == 0 or step == cfg["iterations"]:
             t_eval = time.time()
+            training_rng = rng_state()  # validation draws must not change the training's: same run, evaluated or not
             if val_loader is not None:
                 metrics = evaluate(model, sigreg, val_loader, step_cfg, device, autocast)
                 metrics |= evaluate_losses(model, sigreg, train_eval_loader, step_cfg, device, autocast, "train_eval")
@@ -159,6 +165,7 @@ def train(cfg):
                 if metrics[best_metric] < best:
                     best = metrics[best_metric]
                     save_checkpoint(run_dir / "best.pt", model=trainable_state(model), step=step, **{best_metric: best})
+            set_rng_state(training_rng)
             save_last(run_dir, model, opt, sched, step, best)
             t0 += time.time() - t_eval
         if cfg.get("save_every") and step % cfg["save_every"] == 0:  # to probe the run over training, evaluated or not
@@ -246,6 +253,7 @@ def gradient_shares(model, sigreg, clip, cfg, autocast):
     - norm_tf, norm_sigreg: their norms over the whole encoder (weighted terms, before clipping).
     Adam rescales each parameter: the norms are not the update sizes, the shares give its direction."""
     named = [(n, p) for n, p in model.named_parameters() if p.requires_grad and n.startswith(("encoder", "projector"))]
+    buffers = {n: b.clone() for n, b in model.named_buffers()}  # this train-mode pass must not move BatchNorm's statistics
     with autocast:
         out = losses(model, sigreg, model.encode(clip), cfg)
     terms = {
@@ -271,6 +279,9 @@ def gradient_shares(model, sigreg, clip, cfg, autocast):
         g = {k: torch.cat([v[i] for i in layers["encoder"]]).float() for k, v in grads.items()}
         metrics["grads/cos_tf_sigreg"] = float(F.cosine_similarity(g["tf"], g["sigreg"], dim=0))
         metrics["grads/norm_tf"], metrics["grads/norm_sigreg"] = float(g["tf"].norm()), float(g["sigreg"].norm())
+    with torch.no_grad():
+        for n, b in model.named_buffers():
+            b.copy_(buffers[n])
     return metrics
 
 

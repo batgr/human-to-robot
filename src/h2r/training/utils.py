@@ -74,10 +74,32 @@ def init_wandb(cfg, run_dir):
     )
 
 
-def forever(loader):
-    """restarts the loader at the end of each epoch"""
+class EpochSampler(torch.utils.data.Sampler):
+    """Shuffled training order that a resumed run replays: epoch e is the permutation seeded by (seed, e), cut to whole
+    batches, and its first `start` batches are skipped (the steps already done before the run stopped)"""
+
+    def __init__(self, n, batch_size, seed):
+        self.n, self.batch_size, self.seed = n, batch_size, seed
+        self.epoch = self.start = 0
+
+    def __len__(self):
+        return (self.n // self.batch_size - self.start) * self.batch_size
+
+    def __iter__(self):
+        order = torch.randperm(self.n, generator=torch.Generator().manual_seed(self.seed * 1_000_003 + self.epoch))
+        yield from order[self.start * self.batch_size : self.n // self.batch_size * self.batch_size].tolist()
+
+
+def forever(loader, step=1):
+    """The training batches from step on (1-based), the loader restarted at the end of each epoch; with an EpochSampler,
+    the same batches as a run that never stopped"""
+    sampler = loader.sampler
+    if isinstance(sampler, EpochSampler):
+        sampler.epoch, sampler.start = divmod(step - 1, sampler.n // sampler.batch_size)
     while True:
         yield from loader
+        if isinstance(sampler, EpochSampler):
+            sampler.epoch, sampler.start = sampler.epoch + 1, 0
 
 
 def warmup_cosine(warmup, total):
