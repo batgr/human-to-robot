@@ -76,3 +76,25 @@ def test_latent_actions_smaller_than_the_state():
     assert z.shape == (2, 4, Z)
     assert predictor(emb[:, :-1], z).shape == (2, 4, D)
 
+
+
+def test_validation_rollout_starts_like_the_training_rollout():
+    """RolloutError(context=w): w real states, then a sliding window of w states over the predictions, as rollout_terms;
+    persistence copies the last real state"""
+    from h2r.metrics.prediction import RolloutError
+
+    model, D = small_model()
+    emb, z = torch.randn(2, 5, D), torch.randn(2, 4, D)
+    metric = RolloutError(context=2)
+    metric.update(model, emb, z)
+    ctx, preds = emb[:, :2], []
+    for k in range(3):  # T - w = 3 steps
+        nxt = model.predict(ctx, z[:, k : k + 2])[:, -1:]
+        preds.append(nxt)
+        ctx = torch.cat([ctx[:, 1:], nxt], 1)
+    err = (torch.cat(preds, 1) - emb[:, 2:]).pow(2).mean(-1).mean(0)
+    pers = (emb[:, 1:2] - emb[:, 2:]).pow(2).mean(-1).mean(0)
+    out = metric.compute()
+    assert len([k for k in out if k.startswith("error_h")]) == 3
+    assert all(abs(out[f"error_h{h + 1}"] - err[h].item()) < 1e-5 for h in range(3))
+    assert all(abs(out[f"persistence_h{h + 1}"] - pers[h].item()) < 1e-5 for h in range(3))

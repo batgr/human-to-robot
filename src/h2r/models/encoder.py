@@ -1,5 +1,7 @@
 """Frozen pretrained image encoder"""
 
+from contextlib import nullcontext
+
 import torch
 from torch import nn
 from transformers import AutoModel, ViTConfig, ViTModel
@@ -27,11 +29,11 @@ class FrozenEncoder(nn.Module):
     def train(self, mode=True):
         return super().train(False)  # always in eval mode
 
-    @torch.no_grad()
-    def forward(self, pixels, **kwargs):
-
-        x = (pixels / 255 - self.mean) / self.std
-        return self.model(pixel_values=x)
+    def forward(self, pixels, *, input_grad=False, **kwargs):
+        """Allow input gradients for attribution while keeping the backbone frozen."""
+        with nullcontext() if input_grad else torch.no_grad():
+            x = (pixels / 255 - self.mean) / self.std
+            return self.model(pixel_values=x)
 
 
 class ViTEncoder(nn.Module):

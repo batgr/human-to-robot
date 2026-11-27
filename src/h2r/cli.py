@@ -17,6 +17,11 @@ GROUPS = {
             "configs/data/config.yaml",
             "raw videos -> frame shards",
         ),
+        "resplit": (
+            "h2r.data.prepare:resplit",
+            "configs/data/sim.yaml",
+            "write new scene splits from existing simulator frame shards (--set source_dir=...)",
+        ),
         "droid": (
             "h2r.data.droid:download",
             "configs/data/droid.yaml",

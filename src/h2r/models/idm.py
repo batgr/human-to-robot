@@ -4,7 +4,7 @@ import torch
 from einops import rearrange
 from torch import nn
 
-from h2r.models.module import CrossBlock
+from h2r.models.module import CrossBlock,Attention
 
 
 class IDM(nn.Module):
@@ -23,11 +23,13 @@ class IDM(nn.Module):
         dim_head = dim_head or dim // heads
         z_dim = z_dim or dim
 
-        self.pos_embedding = nn.Parameter(torch.randn(1, 2, dim))  # s_t, s_t+1: the readout needs their order
+        self.pos_embedding = nn.Parameter(torch.randn(1, 2, dim))  
         self.query = nn.Parameter(torch.randn(1, 1, dim) * 0.02)
         self.readout = CrossBlock(dim, heads, dim_head, mlp_ratio * dim)
         self.norm = nn.LayerNorm(dim)
-        self.head = nn.Linear(dim, 2 * z_dim)  # z_dim < dim: a bottleneck on top of the KL
+        self.head = nn.Linear(dim, 2 * z_dim) 
+        
+        
 
         nn.init.zeros_(self.head.weight)  # start at the prior: z ~ N(0, 1), kl = 0
         nn.init.zeros_(self.head.bias)
@@ -47,8 +49,10 @@ class IDM(nn.Module):
         b = emb.size(0)
         x = torch.stack([emb[:, :-1], emb[:, 1:]], dim=2)  # pairs (t, t+1): (B, T-1, 2, D)
         x = rearrange(x, "b t n d -> (b t) n d") + self.pos_embedding
+        
+        
         query = self.query.expand(x.size(0), -1, -1)
-        h = self.readout(query, x)[:, 0]  # the query reads s_t and s_t+1 directly
+        h = self.readout(query, x)[:, 0]  
 
         mu, logvar = self.head(self.norm(h)).chunk(2, dim=-1)
         logvar = logvar.clamp(-10, 10)

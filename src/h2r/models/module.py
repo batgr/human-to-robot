@@ -93,11 +93,11 @@ class CrossAttention(nn.Module):
         inner_dim = dim_head * heads
         self.heads = heads
         self.dropout = dropout
-        self.norm_q = nn.LayerNorm(dim)
-        self.norm_kv = nn.LayerNorm(dim)
+       
         self.to_q = nn.Linear(dim, inner_dim, bias=False)
         self.to_kv = nn.Linear(dim, inner_dim * 2, bias=False)
         self.to_out = nn.Sequential(nn.Linear(inner_dim, dim), nn.Dropout(dropout))
+        
 
     def forward(self, x, context):
         """
@@ -105,8 +105,8 @@ class CrossAttention(nn.Module):
         context : (B, L, D), one state per frame
         """
         drop = self.dropout if self.training else 0.0
-        q = self.to_q(self.norm_q(x))
-        k, v = self.to_kv(self.norm_kv(context)).chunk(2, dim=-1)
+        q = self.to_q(x)
+        k, v = self.to_kv(context).chunk(2, dim=-1)
         q, k, v = (
             rearrange(t, "b t (h d) -> b h t d", h=self.heads) for t in (q, k, v)
         )
@@ -164,13 +164,17 @@ class CrossBlock(nn.Module):
     def __init__(self, dim, heads, dim_head, mlp_dim, dropout=0.0):
         super().__init__()
 
-        self.attn = CrossAttention(dim, heads=heads, dim_head=dim_head, dropout=dropout)
+        self.cross_attn = CrossAttention(dim, heads=heads, dim_head=dim_head, dropout=dropout)
         self.mlp = FeedForward(dim, mlp_dim, dropout=dropout)
-        self.norm = nn.LayerNorm(dim)
+        self.attn = Attention(dim=dim,heads=heads,dim_head=dim_head)
+        self.norm1 =  nn.LayerNorm(dim, eps=1e-6)
+        self.norm2 =  nn.LayerNorm(dim, eps=1e-6)
+        self.norm3 =  nn.LayerNorm(dim, eps=1e-6)
 
     def forward(self, x, context):
-        x = x + self.attn(x, context)
-        x = x + self.mlp(self.norm(x))
+        context = context + self.attn(self.norm1(context),causal=False)
+        x = x + self.cross_attn(self.norm2(x), context)
+        x = x + self.mlp(self.norm3(x))
         return x
 
 

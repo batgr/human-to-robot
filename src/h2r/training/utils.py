@@ -1,3 +1,4 @@
+import copy
 import torch
 import random
 import numpy as np
@@ -9,6 +10,8 @@ import yaml
 import math
 import json
 import os
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.utils.flop_counter import FlopCounterMode
 
 
 def seed_everything(seed):
@@ -88,8 +91,7 @@ def warmup_cosine(warmup, total):
 
 
 def build_optimizer(model, optim, iterations):
-    """AdamW (no weight decay on biases, norms, embeddings and learned queries) and its warmup-cosine schedule;
-    optim: lr, weight_decay, warmup (share of the iterations)"""
+    
     decay, no_decay = [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -106,8 +108,11 @@ def build_optimizer(model, optim, iterations):
             {"params": no_decay, "weight_decay": 0.0},
         ],
         lr=optim["lr"],
+        betas=tuple(optim["betas"]),
+        eps=optim["eps"],
     )
-    schedule = warmup_cosine(int(optim["warmup"] * iterations), iterations)
+    # schedule = warmup_cosine(int(optim["warmup"] * iterations), iterations)
+    schedule = lambda step: 1.0  # constant lr
     return opt, torch.optim.lr_scheduler.LambdaLR(opt, schedule)
 
 
@@ -135,6 +140,16 @@ def peak_memory_gb(device):
     if device.type == "mps":
         return torch.mps.driver_allocated_memory() / 1e9
     return None
+
+
+def flops(model, run):
+    """FLOPs of run(model), backward included when run calls it (a multiply-add counts for 2). Counted on a copy in eval
+    mode on the meta device: no computation, and the same count on every machine (the fused attention of the CPU and the
+    backward on MPS are not all counted)"""
+    meta = copy.deepcopy(model).to("meta").eval()
+    with FlopCounterMode(display=False) as counter, sdpa_kernel(SDPBackend.MATH):
+        run(meta)
+    return counter.get_total_flops()
 
 
 def grad_norms(model):
@@ -224,11 +239,6 @@ def trainable_state(model):
     """State dict without the frozen weights (a frozen encoder reloads from the Hub), buffers kept"""
     frozen = {n for n, p in model.named_parameters() if not p.requires_grad}
     return {k: v for k, v in model.state_dict().items() if k not in frozen}
-
-
-def epoch_of(step, epoch_steps):
-    """0, 1, 2...: the epoch of a step (steps start at 1, epoch e = steps e * epoch_steps + 1 to (e + 1) * epoch_steps)"""
-    return max(step - 1, 0) // epoch_steps
 
 
 def optimizer_step(loss, model, opt, sched, grad_clip=None):

@@ -130,24 +130,29 @@ class PredictorInternals:
 
 
 class RolloutError:
-    """Open-loop unrolling from one real state, JEPA-WM's test protocol (Terver et al. 2025): the predictor reads back
-    its own predictions in a window of history_size states (W_p), with the IDM's latent actions (mu) of the true transitions.
-    - error_h{h}: MSE of the state h steps ahead, h = 1..T-1;
-    - persistence_h{h}: MSE of copying the first state (s_0 for s_h), the level to beat;
+    """Open-loop unrolling as in the training's rollout loss: `context` real states (rollout_context), then the
+    predictor reads back its own predictions in a sliding window of `context` states, with the IDM's latent actions
+    (mu) of the true transitions, to the end of the clip.
+    - error_h{h}: MSE of the state h steps after the last real one, h = 1..T-context;
+    - persistence_h{h}: MSE of copying the last real state, the level to beat;
     - gain_over_persistence_h{h} = 1 - error_h{h} / persistence_h{h}: 0 = as good as copying, 1 = perfect;
     - growth_h{h} = error_h{h} / error_h{h-1}: growth of the error per step (the effective Lipschitz constant of the
-      unrolled predictor, their section D), which the rollout loss should lower.
+      unrolled predictor, Terver et al. 2025, section D), which the rollout loss should lower.
     """
 
-    def __init__(self):
+    def __init__(self, context):
+        self.context = context
         self.n, self.err, self.persistence = 0, 0.0, 0.0
 
     def update(self, model, emb, z):
         """emb: (B, T, D) states, z: (B, T-1, z_dim) latent actions of the true transitions"""
-        pred = model.rollout(emb[:, :1], z[:, :0], z[:, None])[:, 0]  # (B, T-1, D)
-        target = emb[:, 1:].float()
+        w = self.context
+        if w >= emb.size(1):
+            raise ValueError(f"rollout_context {w} leaves nothing to unroll in clips of {emb.size(1)} frames")
+        pred = model.rollout(emb[:, :w], z[:, : w - 1], z[:, None, w - 1 :], history_size=w)[:, 0]  # (B, T-w, D)
+        target = emb[:, w:].float()
         self.err += (pred.float() - target).pow(2).mean(-1).sum(0)
-        self.persistence += (emb[:, :1].float() - target).pow(2).mean(-1).sum(0)
+        self.persistence += (emb[:, w - 1 : w].float() - target).pow(2).mean(-1).sum(0)
         self.n += len(emb)
 
     def compute(self):

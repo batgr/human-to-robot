@@ -95,7 +95,7 @@ def test_train_controller_end_to_end(tiny_runs):
     cfg |= {"world_model": str(wm), "output_dir": str(tmp / "out"), "precision": "fp32", "horizon": 3,
             "iterations": 4, "batch_size": 8, "log_every": 2, "eval_every": 2}
     cfg["model"]["mlp_dim"] = 32
-    cfg["data"] |= {"root": str(tmp / "sim"), "cache": str(tmp / "cache")}
+    cfg["data"] |= {"root": str(tmp / "sim"), "hf_repo": None, "cache": str(tmp / "cache")}
     train(cfg)
 
     run = next((tmp / "out").iterdir())
@@ -103,9 +103,15 @@ def test_train_controller_end_to_end(tiny_runs):
     test = next(line for line in lines if "test_sim/loss" in line)  # test_<name of the data root>, one per test set
     assert any("val/loss" in line for line in lines)
     assert {"test_sim/loss", "test_sim_rollout/error_h3", "test_sim_rollout/error_idm_h3", "test_sim_rollout/error_ratio_h3"} <= test.keys()
-    assert (tmp / "cache" / "wm-tiny" / "sim-train.pt").exists()
+    assert list((tmp / "cache" / "wm-tiny").glob("train-*.pt"))
+    assert yaml.safe_load((run / "config.yaml").read_text())["datasets"][str(tmp / "sim")]["id"]
     model, ctrl = load_controller(run, torch.device("cpu"))
     assert not any(p.requires_grad for p in ctrl.parameters())
+    weights = model.state_dict()
+    weights["projector.net.3.bias"] += 1
+    torch.save({"model": weights}, wm / "best.pt")
+    with pytest.raises(ValueError, match="checkpoint changed"):
+        load_controller(run, torch.device("cpu"))
 
 
 def test_load_controller_takes_the_checkpoint_it_was_trained_on(tiny_runs):
@@ -127,3 +133,38 @@ def test_load_controller_takes_the_checkpoint_it_was_trained_on(tiny_runs):
 
     loaded, _ = load_controller(run, device)
     assert all(torch.equal(v, step[k]) for k, v in loaded.state_dict().items())
+
+
+def test_encoded_cache_tracks_shards_and_loaded_checkpoint(tiny_runs, monkeypatch):
+    from contextlib import nullcontext
+    from h2r.models.jepa import load_world_model
+    from h2r.training.controller import encoded
+
+    tmp, wm = tiny_runs
+    root, device = tmp / "sim", torch.device("cpu")
+    cfg = {"world_model": str(wm), "data": {"cache": str(tmp / "cache")}, "precision": "fp32"}
+
+    def read(model, folder):
+        return encoded(model, cfg, folder, "train", device, nullcontext())
+
+    model, _ = load_world_model(wm, device)
+    original = read(model, root)
+    with monkeypatch.context() as patch:
+        patch.setattr(model, "encode", lambda x: pytest.fail("unexpected re-encoding"))
+        assert torch.equal(read(model, root)["s"][0], original["s"][0])
+
+    other = tmp / "other/sim/frames"
+    other.mkdir(parents=True)
+    path = root / "frames/train-00000.parquet"
+    table = pq.read_table(path).slice(0, 2)
+    pq.write_table(table, other / path.name)
+    assert len(read(model, other.parent)["s"]) == 2
+    pq.write_table(table.slice(0, 1), path)
+    assert len(read(model, root)["s"]) == 1
+
+    # Replace best.pt at the same path. The already loaded model still has its original cache.
+    weights = model.state_dict()
+    weights["projector.net.3.bias"] = weights["projector.net.3.bias"] + 1
+    torch.save({"model": weights}, wm / "best.pt")
+    replacement, _ = load_world_model(wm, device)
+    assert not torch.equal(read(model, root)["s"][0], read(replacement, root)["s"][0])

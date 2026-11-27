@@ -9,7 +9,8 @@ from pathlib import Path
 
 import torch
 
-from h2r.data.dataset import decode, download, read_episodes, shards, windows
+from h2r.data.artifacts import active_root, atomic_file, fingerprint, provenance, sha256, shards
+from h2r.data.dataset import decode, download, read_episodes, windows
 from h2r.metrics.control import ControlledRollout
 from h2r.models.controller import build_controller
 from h2r.models.jepa import load_world_model
@@ -55,19 +56,35 @@ def as_list(value):
 
 
 def encoded(model, cfg, root, split, device, autocast):
-    """States and actions of a split, encoded once per world model run and dataset (lists of episodes)"""
-    run, checkpoint = Path(cfg["world_model"]).name, cfg.get("checkpoint", "best.pt")  # runs before the key: best.pt
-    folder = run if checkpoint == "best.pt" else f"{run}-{Path(checkpoint).stem}"
-    path = Path(cfg["data"]["cache"]) / folder / f"{Path(root).name}-{split}.pt"
+    """Cache the encoding of these exact shards with this checkpoint and numerical precision."""
+    files = shards(root, split)
+    if not files:
+        raise ValueError(f"no {split} shards in {root}")
+    run = Path(cfg["world_model"])
+    source = getattr(model, "encoding_source", None)
+    if source is None:
+        source = {"checkpoint": sha256(run / cfg.get("checkpoint", "best.pt")), "config": sha256(run / "config.yaml")}
+    key = fingerprint({
+        "format": 1,
+        "shards": [(p.name, sha256(p)) for p in files],
+        "model": source,
+        "precision": cfg.get("precision"),
+        "autocast": str(getattr(autocast, "fast_dtype", None)),
+        "device": device.type,
+        "split": split,
+    })
+    path = Path(cfg["data"]["cache"]) / run.name / f"{split}-{key}.pt"
     if not path.exists():
         print(f"encoding the {split} episodes of {root} with {cfg['world_model']}")
         out = {"s": [], "a": []}
-        for shard in shards(root, split):  # one at a time: a split of JPEGs would fill the RAM
+        for shard in files:  # one at a time: a split of JPEGs would fill the RAM
             part = encode_episodes(model, read_episodes(shard), device, autocast)
-            out = {k: out[k] + part[k] for k in out}
-        path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(out, path)
-    return {k: list(v) for k, v in torch.load(path).items() if k in ("s", "a")}
+            for k in out:
+                out[k].extend(part[k])
+        with atomic_file(path) as tmp:
+            torch.save(out, tmp)
+        return out
+    return torch.load(path)
 
 
 def transitions(data):
@@ -119,12 +136,19 @@ def train(cfg):
 
     roots = as_list(cfg["data"]["root"])
     test_roots = as_list(cfg["data"].get("test_root") or roots)
-    for repo, root in zip(as_list(cfg["data"]["hf_repo"]), roots):
-        download(repo, root)
+    repos = as_list(cfg["data"]["hf_repo"])
+    revisions = as_list(cfg["data"].get("revision"))
+    if len(revisions) == 1:
+        revisions *= len(roots)
+    for repo, root, revision in zip(repos, roots, revisions, strict=True):
+        download(repo, root, revision=revision)
+    versions = {root: active_root(root) for root in dict.fromkeys(roots + test_roots)}
+    cfg = cfg | {"datasets": {str(root): provenance(path) for root, path in versions.items()}}
     model, wm_cfg = load_world_model(cfg["world_model"], device, cfg["checkpoint"])
+    cfg["world_model_sha256"] = model.encoding_source["checkpoint"]
 
     def episodes(root, split):
-        data = encoded(model, cfg, root, split, device, autocast)
+        data = encoded(model, cfg, versions[root], split, device, autocast)
         with (
             torch.no_grad(),
             autocast,

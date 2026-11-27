@@ -8,7 +8,8 @@ root: data/h2r-sim                # frame shards of the episodes (states encoded
 cache: data/cache
 splits: [val, test]               # val: the tuning set; test: the verdict, read once
 
-context: 2                        # real states before the actions to find, linked by the controller's z
+history_size: 2                   # real states before the actions to find, linked by the controller's z; overrides
+                                  # the world model's
 horizon: 3                        # actions the CEM plans
 goal: 7                           # goal state, steps after the current state (gate_far, known case, verdict);
                                   # gate_near: the goal right after the horizon

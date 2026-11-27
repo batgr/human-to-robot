@@ -17,7 +17,9 @@ import torch
 import yaml
 from huggingface_hub import hf_hub_download
 
-from h2r.data.dataset import decode, shards
+from h2r.data.artifacts import active_root, provenance, shards
+from h2r.data.dataset import decode
+from h2r.data.hub import commit
 from h2r.data.prepare import data_frame, states_to_actions, write_video
 
 
@@ -173,13 +175,13 @@ def goal_schedule(kind, goals, steps, k=None, times=None):
     return goals[idx]
 
 
-def demonstrations(cfg, env):
+def demonstrations(cfg, env, frames_root=None):
     """The recorded episodes the closed loop starts from: [{"video", "seed", "jpegs" (T,), "actions" (T - 1, 7),
     "commands" (T - 1, 7) OSC commands sent, "states" (T, 7) robot states, "cube" (T, 3)}]
     """
     e = cfg["episodes"]
     out = []
-    for shard in shards(e["root"], e["split"]):
+    for shard in shards(frames_root or e["root"], e["split"]):
         for r in pq.read_table(
             shard, columns=["video", "frames", "actions"]
         ).to_pylist():
@@ -188,17 +190,14 @@ def demonstrations(cfg, env):
             folder = (
                 "raw/" + r["video"].rsplit("/", 1)[0]
             )  # raw/<robot>/<task>/<recorded_by>/episode_<seed>
-            raw = {
-                name: pq.read_table(
-                    hf_hub_download(
-                        e["hf_repo"],
-                        f"{folder}/{name}",
-                        repo_type="dataset",
-                        local_dir=e["root"],
-                    )
-                ).to_pylist()
-                for name in ("sim.parquet", "state.parquet")
-            }
+            raw = {}
+            for name in ("sim.parquet", "state.parquet"):
+                filename = f"{folder}/{name}"
+                path = Path(e["root"]) / filename
+                if e["hf_repo"]:
+                    path = hf_hub_download(e["hf_repo"], filename, repo_type="dataset",
+                                           revision=e.get("revision"), local_dir=e["root"])
+                raw[name] = pq.read_table(path).to_pylist()
             cube = np.array([s["object"] for s in raw["sim.parquet"]])
             if (
                 e["lifted_only"]
@@ -231,16 +230,16 @@ def encode(model, frames, device):
 
 def plan_step(model, controller, states, actions, goal, p):
     """CEM over the next p["horizon"] actions of the data. states: the encoded states so far, actions: the achieved
-    actions between them. Context: the last p["context"] states, linked by the controller's z of the achieved actions;
-    before the start, the first state repeated and a zero action. -> plan (H, 7), final mean cost of the elites
+    actions between them. Context: the last model.history_size states, linked by the controller's z of the achieved
+    actions; fewer at the episode start (1 state at the first step), no padding. -> plan (H, 7), final mean cost of
+    the elites
     """
-    c, h = p["context"], p["horizon"]
-    past_s = [states[0]] * (c - 1) + states
-    past_a = [np.zeros(7)] * (c - 1) + actions
+    h = p["horizon"]
     with torch.no_grad():
-        s = torch.stack(past_s[-c:])[None]  # (1, C, D)
+        s = torch.stack(states[-model.history_size :])[None]  # (1, C, D), C <= history_size
+        c = s.size(1)
         a = torch.tensor(
-            np.array(past_a[len(past_a) - (c - 1) :]).reshape(-1, 7),
+            np.array(actions[len(actions) - (c - 1) :]).reshape(-1, 7),
             dtype=torch.float32,
         )
         z = controller(a[None].to(s.device), s[:, :-1])  # (1, C - 1, z_dim)
@@ -392,7 +391,7 @@ def run_name(cfg):
     if p["type"] != "cem":
         return p["type"]
     goal = f"dense{p['k']}" if p["goal"] == "dense" else p["goal"]
-    return f"cem-{goal}-h{p['horizon']}-c{p['context']}"
+    return f"cem-{goal}-h{p['horizon']}-hs{p['history_size']}"
 
 
 def run(cfg):
@@ -400,6 +399,14 @@ def run(cfg):
     per episode, with its per-step log), summary.json and the videos"""
     from h2r.envs.robosuite_env import RobosuiteEnv  # robosuite only for this command
 
+    episodes = cfg["episodes"]
+    frames_root = active_root(episodes["root"])
+    dataset = provenance(frames_root)
+    source = dataset.get("source_dataset", dataset)
+    if repo := episodes.get("hf_repo"):
+        revision = source.get("revision") if source.get("repo") == repo else None
+        episodes = episodes | {"revision": commit(repo, episodes.get("revision") or revision)}
+    cfg = cfg | {"dataset": dataset, "episodes": episodes}
     out = Path(cfg["output_dir"]) / (cfg["name"] or run_name(cfg))
     out.mkdir(parents=True, exist_ok=True)
     yaml.safe_dump(cfg, open(out / "config.yaml", "w"), sort_keys=False)
@@ -411,8 +418,8 @@ def run(cfg):
 
         device = pick_device()
         model, controller = load_controller(cfg["policy"]["controller"], device)
-        model.history_size = cfg["policy"]["context"]
-    demos = demonstrations(cfg, env)
+        model.history_size = cfg["policy"]["history_size"]
+    demos = demonstrations(cfg, env, frames_root)
     results = []
     with open(out / "episodes.jsonl", "w") as f:
         for i, demo in enumerate(demos):
@@ -699,7 +706,7 @@ def state_probe(train, data):
 def battery(model, controller, data, train, policies, cfg, device):
     """Every offline measure on one split -> (metrics, per-window values)"""
     c, h, g, k, p, rules = (
-        cfg["context"],
+        cfg["history_size"],
         cfg["horizon"],
         cfg["goal"],
         cfg["candidates"],
@@ -861,25 +868,27 @@ def offline(cfg):
     ctrl_cfg = yaml.safe_load(open(run / "config.yaml"))
     ctrl_cfg["data"]["cache"] = cfg["cache"]
     model, controller = load_controller(run, device)
-    model.history_size = cfg["context"]
+    model.history_size = cfg["history_size"]
     autocast = make_autocast(ctrl_cfg["precision"], device)
+    root = active_root(cfg["root"])
+    cfg = cfg | {"dataset": provenance(root)}
     out = Path(cfg["output_dir"]) / (
         cfg["name"] or f"{run.parent.name}-{run.name}-{Path(cfg['root']).name}"
     )
     out.mkdir(parents=True, exist_ok=True)
     yaml.safe_dump(cfg, open(out / "config.yaml", "w"), sort_keys=False)
 
-    train = encoded(model, ctrl_cfg, cfg["root"], "train", device, autocast)
+    train = encoded(model, ctrl_cfg, root, "train", device, autocast)
     metrics = {}
     for split in cfg["splits"]:
         start = time.time()
-        data = encoded(model, ctrl_cfg, cfg["root"], split, device, autocast)
+        data = encoded(model, ctrl_cfg, root, split, device, autocast)
         metrics[split], saved = battery(
             model,
             controller,
             data,
             train,
-            recording_policies(cfg["root"], split, data),
+            recording_policies(root, split, data),
             cfg,
             device,
         )

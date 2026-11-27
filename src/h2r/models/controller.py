@@ -73,6 +73,8 @@ def load_controller(run_dir, device):
     run_dir = Path(run_dir)
     cfg = yaml.safe_load(open(run_dir / "config.yaml"))
     model, wm_cfg = load_world_model(cfg["world_model"], device, cfg.get("checkpoint", "best.pt"))  # runs before the key: best.pt
+    if "world_model_sha256" in cfg and model.encoding_source["checkpoint"] != cfg["world_model_sha256"]:
+        raise ValueError("the world model checkpoint changed since this controller was trained")
     ctrl = build_controller(cfg["model"], wm_cfg).to(device)
     ctrl.load_state_dict(torch.load(run_dir / "best.pt", map_location=device)["model"])
     return model, ctrl.eval().requires_grad_(False)

@@ -1,6 +1,6 @@
 embed_dim: &D 192
-latent_action_dim: &Z 64
-history_size: 2
+latent_action_dim: &Z 8
+history_size: 1
 encoder: configs/models/encoders/vit.yaml
 
 projector:
@@ -9,7 +9,6 @@ projector:
 
 predictor:
   dim: *D
-  num_frames: 7
   cond_dim: *Z
   depth: 6
   heads: 3

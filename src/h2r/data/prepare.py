@@ -3,17 +3,22 @@
 import hashlib
 import os
 import random
+import re
 import shutil
 import subprocess
 import tempfile
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+import yaml
 from huggingface_hub import HfApi
 from scipy.spatial.transform import Rotation
+
+from h2r.data.artifacts import active_root, dataset_lock, new_version, provenance, shards, write_manifest
 
 VIDEO_EXTS = {".mp4", ".webm", ".mov", ".mkv", ".avi"}
 JPEG_END = b"\xff\xd9"
@@ -99,99 +104,132 @@ def data_frame(frame, fps, crf, size):
         return extract_frames(video, fps, size)[0]
 
 
-def extract(cfg):
-    raw, out = Path(cfg["raw_dir"]), Path(cfg["processed_dir"])
-    videos = sorted(
-        str(p.relative_to(raw))
-        for p in raw.rglob("*")
-        if p.suffix.lower() in VIDEO_EXTS
-        and not p.name.startswith(".")  # skip macOS ._ files
-    )
-    # shuffled: each shard is a random sample of the videos (fetch takes whole shards); the splits do not move
-    random.Random(cfg["split"]["seed"]).shuffle(videos)
-    print(f"{len(videos)} videos in {raw}")
+def split_key(video, by):
+    path = Path(video)
+    if by == "video":
+        return video
+    if by == "folder":
+        return str(path.parent)
+    if by == "scene":
+        # <robot>/<task>/<policy>/episode_<seed>/<camera>; cameras, robots and policies share the scene.
+        if len(path.parts) != 5 or not re.fullmatch(r"episode_\d+", path.parent.name):
+            raise ValueError(f"expected a simulator episode path for split_by=scene: {video}")
+        return f"{path.parts[1]}/{int(path.parent.name.removeprefix('episode_'))}"
+    raise ValueError(f"unknown split_by: {by}")
 
-    (out / "frames").mkdir(parents=True, exist_ok=True)
-    shutil.copy(cfg["config_path"], out / "config.yaml")  # how the frames were made
-    columns = [("video", pa.string()), ("frames", pa.list_(pa.binary()))]
-    if cfg.get("actions"):  # the actions between frames, and the absolute state at each frame (probes)
-        columns.append(("actions", pa.list_(pa.list_(pa.float32()))))
-        columns.append(("states", pa.list_(pa.list_(pa.float32()))))
-    schema = pa.schema(columns)
-    buffers, shards, manifest = {}, {}, []
 
-    def flush(split):
-        rows = buffers.pop(split)
-        name = f"{split}-{shards.get(split, 0):05d}.parquet"
-        shards[split] = shards.get(split, 0) + 1
-        pq.write_table(pa.Table.from_pylist(rows, schema=schema), out / "frames" / name)
-        manifest.extend(
-            {
-                "video": r["video"],
-                "split": split,
-                "n_frames": len(r["frames"]),
-                "shard": name,
-                "actions": r.get("actions") is not None,
-            }
-            for r in rows
-        )
+def write_shards(cfg, rows, schema):
+    out = Path(cfg["processed_dir"])
+    buffers, counts, manifest = defaultdict(list), Counter(), []
+    with dataset_lock(out), new_version(out) as stage:
+        effective = {k: str(v) if isinstance(v, Path) else v for k, v in cfg.items() if k != "config_path"}
+        (stage / "config.yaml").write_text(yaml.safe_dump(effective, sort_keys=False))
 
-    def work(video):
-        frames = extract_frames(raw / video, cfg["fps"], cfg["image_size"], cfg.get("crop", True))
-        state = (raw / video).parent / "state.parquet"
-        states = (
-            frame_states(state, len(frames), cfg["fps"])
-            if cfg.get("actions") and state.exists() and frames
-            else None
-        )
-        return video, frames, states
+        def flush(split):
+            batch = buffers.pop(split)
+            name = f"{split}-{counts[split]:05d}.parquet"
+            counts[split] += 1
+            pq.write_table(pa.Table.from_pylist(batch, schema=schema), stage / "frames" / name)
+            for row in batch:
+                manifest.append({"video": row["video"], "split": split, "n_frames": len(row["frames"]),
+                                 "shard": name, "actions": row.get("actions") is not None})
 
-    with ThreadPoolExecutor(os.cpu_count()) as pool:
-        for start in range(0, len(videos), 256):  # chunks keep memory bounded
-            for video, frames, states in pool.map(work, videos[start : start + 256]):
-                if len(frames) < cfg["min_frames"]:
-                    continue  # no transition, or unreadable
-                # split_by folder: the cameras of an episode share its folder, so a split
-                key = (
-                    str(Path(video).parent)
-                    if cfg.get("split_by") == "folder"
-                    else video
-                )
-                split = split_of(key, cfg["split"])
-                row = {"video": video, "frames": frames}
-                if cfg.get("actions"):
-                    row |= {
-                        "actions": None if states is None else states_to_actions(states).astype(np.float32).tolist(),
-                        "states": None if states is None else states.astype(np.float32).tolist(),
-                    }
-                buffers.setdefault(split, []).append(row)
-                if len(buffers[split]) == cfg["shard_size"]:
-                    flush(split)
-            print(f"{min(start + 256, len(videos))} / {len(videos)}", flush=True)
-    for split in list(buffers):
-        flush(split)
-
-    pq.write_table(pa.Table.from_pylist(manifest), out / "manifest.parquet")
+        for row in rows:
+            key = split_key(row["video"], cfg.get("split_by", "video"))
+            split = split_of(key, cfg["split"])
+            buffers[split].append(row)
+            if len(buffers[split]) >= cfg["shard_size"]:
+                flush(split)
+        for split in list(buffers):
+            flush(split)
+        write_manifest(stage, manifest)
     for split in ("train", "val", "test"):
         kept = [m for m in manifest if m["split"] == split]
         print(f"{split}: {len(kept)} videos, {sum(m['n_frames'] for m in kept)} frames")
-    print(
-        f"dropped (< {cfg['min_frames']} frames or unreadable): {len(videos) - len(manifest)}"
-    )
+    return len(manifest)
+
+
+def extract(cfg):
+    raw = Path(cfg["raw_dir"])
+    videos = sorted(str(p.relative_to(raw)) for p in raw.rglob("*")
+                    if p.suffix.lower() in VIDEO_EXTS and not p.name.startswith("."))
+    random.Random(cfg["split"]["seed"]).shuffle(videos)
+    print(f"{len(videos)} videos in {raw}")
+
+    columns = [("video", pa.string()), ("frames", pa.list_(pa.binary()))]
+    if cfg.get("actions"):
+        vector_list = pa.list_(pa.list_(pa.float32()))
+        columns.extend([("actions", vector_list), ("states", vector_list)])
+
+    def work(video):
+        frames = extract_frames(raw / video, cfg["fps"], cfg["image_size"], cfg.get("crop", True))
+        if len(frames) < cfg["min_frames"]:
+            return None
+        row = {"video": video, "frames": frames}
+        state = (raw / video).parent / "state.parquet"
+        if cfg.get("actions") and state.exists():
+            states = frame_states(state, len(frames), cfg["fps"])
+            row["actions"] = states_to_actions(states).astype(np.float32).tolist()
+            row["states"] = states.astype(np.float32).tolist()
+        return row
+
+    def rows():
+        with ThreadPoolExecutor(os.cpu_count()) as pool:
+            for start in range(0, len(videos), 256):
+                yield from (r for r in pool.map(work, videos[start:start + 256]) if r is not None)
+                print(f"{min(start + 256, len(videos))} / {len(videos)}", flush=True)
+
+    kept = write_shards(cfg, rows(), pa.schema(columns))
+    print(f"dropped (< {cfg['min_frames']} frames or unreadable): {len(videos) - kept}")
+
+
+def resplit(cfg):
+    """Repartition recorded episodes without decoding video or changing frames or actions."""
+    if not cfg.get("source_dir"):
+        raise ValueError("resplit requires source_dir, the existing dataset of simulator episodes")
+    source = active_root(cfg["source_dir"])
+    if Path(cfg["source_dir"]).resolve() == Path(cfg["processed_dir"]).resolve():
+        raise ValueError("use a distinct processed_dir to keep the reference split")
+    files = shards(source)
+    if not files:
+        raise ValueError(f"no frame shards in {source}")
+    recipe = yaml.safe_load((source / "config.yaml").read_text())
+    for key in ("split_by", "split", "shard_size", "processed_dir", "hf_repo", "private", "source_dir"):
+        recipe[key] = cfg[key]
+    recipe["source_dataset"] = provenance(source)
+
+    def rows():
+        for shard in files:
+            for batch in pq.ParquetFile(shard).iter_batches(batch_size=8):
+                yield from batch.to_pylist()
+
+    schema = pa.unify_schemas([pq.read_schema(path) for path in files])
+    write_shards(recipe, rows(), schema)
 
 
 def push(cfg):
-    """processed_dir -> hf_repo, or into its folder <subset>/ when subset is set: one Hub dataset of several
-    subsets, read in part with h2r.data.dataset.fetch"""
+    """Upload the active dataset, optionally under a subset folder in a shared Hub repository."""
     api = HfApi()
-    api.create_repo(
-        cfg["hf_repo"], repo_type="dataset", private=cfg["private"], exist_ok=True
-    )
-    api.upload_folder(
-        repo_id=cfg["hf_repo"], folder_path=cfg["processed_dir"], repo_type="dataset",
-        path_in_repo=cfg.get("subset"),
-        ignore_patterns=["._*", "**/._*", "**/*.arrow"],  # macOS ._ files, ClipDataset's local .arrow copies
-    )
+    root = Path(cfg["processed_dir"])
+    # upload_folder walks real directories. Export public files as links to avoid copying raw videos.
+    with dataset_lock(root), tempfile.TemporaryDirectory() as export:
+        names = {p.name for p in shards(root)}
+        if not names:
+            raise ValueError(f"no frame shards to publish in {root}")
+        skip = shutil.ignore_patterns(".h2r", ".cache", ".DS_Store", "._*", "*.arrow")
+
+        def ignore(folder, entries):
+            if Path(folder) == root / "frames":
+                return set(entries) - names
+            return skip(folder, entries) | {name for name in entries if not (Path(folder) / name).exists()}
+
+        shutil.copytree(root, export, dirs_exist_ok=True, ignore=ignore,
+                        copy_function=lambda src, dst: os.symlink(Path(src).resolve(), dst))
+        api.create_repo(cfg["hf_repo"], repo_type="dataset", private=cfg["private"], exist_ok=True)
+        api.upload_folder(
+            repo_id=cfg["hf_repo"], folder_path=export, repo_type="dataset", path_in_repo=cfg.get("subset"),
+            delete_patterns=[f"frames/{split}-*.parquet" for split in ("train", "val", "test")],
+        )
     visibility = "private" if cfg["private"] else "public"
     where = f"{cfg['hf_repo']}/{cfg['subset']}" if cfg.get("subset") else cfg["hf_repo"]
     print(f"pushed {cfg['processed_dir']} to {where} ({visibility})")

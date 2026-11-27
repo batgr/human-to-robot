@@ -58,8 +58,10 @@ def test_plan_step_plans_the_horizon_from_any_context(context):
     controller = Controller(dim=D, z_dim=D).eval()
     torch.nn.init.normal_(controller.head.weight, std=0.1)
     states, actions = [torch.randn(D) for _ in range(2)], [np.zeros(7)]  # two steps in: one achieved action
-    plan, cost = plan_step(model, controller, states, actions, torch.randn(D),
-                           {"context": context, "horizon": 2, "samples": 20, "elites": 4, "iterations": 2})
+    p = {"history_size": context, "horizon": 2, "samples": 20, "elites": 4, "iterations": 2}
+    plan, cost = plan_step(model, controller, states, actions, torch.randn(D), p)
+    assert plan.shape == (2, 7) and np.isfinite(cost)
+    plan, cost = plan_step(model, controller, states[:1], [], torch.randn(D), p)  # first step: one state, no padding
     assert plan.shape == (2, 7) and np.isfinite(cost)
 
 
@@ -140,7 +142,7 @@ def test_battery_runs_on_a_small_model():
     controller = Controller(dim=D, z_dim=64).eval()
     controller.head = torch.nn.Linear(controller.head.in_features, D)
     data = episodes_imagined_by(model, controller, n=8, length=17, D=D)
-    cfg = {"context": 2, "horizon": 3, "goal": 7, "candidates": 3, "rules": {"near": 0.75, "far": 0.5},
+    cfg = {"history_size": 2, "horizon": 3, "goal": 7, "candidates": 3, "rules": {"near": 0.75, "far": 0.5},
            "cem": {"samples": 20, "elites": 4, "iterations": 2}}
     metrics, saved = battery(model, controller, data, data, None, cfg, "cpu")
     assert metrics["gate_near"]["windows"] == 8 * 4 and metrics["gate_far"]["windows"] == 8 * 2

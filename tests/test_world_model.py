@@ -1,44 +1,42 @@
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import torch
 import torch.nn.functional as F
 from test_jepa import small_model
 
 
-def test_rollout_terms_match_an_explicit_unrolling():
-    """L_k = error on state j after k steps from the real state j - k, each step in a window of w states
-    that holds the previous predictions; every j >= k is a target"""
+def test_rollout_terms_slide_a_window_of_real_then_predicted_states():
+    """L_k = error on the state predicted at step k, from every window of w real states, each step reading the w last
+    states, predictions included"""
     from h2r.training.world_model import rollout_terms
 
     model, D = small_model()
-    T, w = 7, 3
+    T, w, steps = 8, 3, 3
     emb, z = torch.randn(2, T, D), torch.randn(2, T - 1, D)
 
-    def unroll(j, k):
-        """prediction of state j after k steps from j - k, windows clipped at the start of the clip"""
-        states = {p: emb[:, p] for p in range(j - k + 1)}
-        for q in range(j - k + 1, j + 1):  # predict state q from the window before it
-            a = max(0, q - w)
-            ctx = torch.stack([states[p] for p in range(a, q)], dim=1)
-            states[q] = model.predict(ctx, z[:, a:q])[:, -1]
-        return states[j]
+    def unroll(i, k):
+        """state predicted at step k from the real states i..i+w-1"""
+        states = list(emb[:, i : i + w].unbind(1))
+        for q in range(k):
+            ctx = torch.stack(states[-w:], dim=1)
+            states.append(model.predict(ctx, z[:, i + q : i + q + w])[:, -1])
+        return states[-1]
 
-    terms = rollout_terms(model, emb, z, steps=4, w=w)
-    assert len(terms) == 3  # L_2, L_3, L_4
+    terms = rollout_terms(model, emb, z, steps=steps, w=w)
+    assert len(terms) == 2  # L_2, L_3
+    starts = range(T - w - steps + 1)
     for k, term in enumerate(terms, start=2):
-        expected = torch.stack([unroll(j, k) for j in range(k, T)], dim=1)
-        assert torch.allclose(term, F.mse_loss(expected, emb[:, k:]), atol=1e-5)
-    assert rollout_terms(model, emb, z, steps=1, w=w) == []
-
-
-def test_rollout_starts_at_the_first_step_of_its_epoch():
-    from h2r.training.world_model import epoch_of, rollout_start
-
-    assert [epoch_of(s, 10) for s in (1, 10, 11, 20, 21)] == [0, 0, 1, 1, 2]
-    assert rollout_start({"rollout_from_epoch": 0}, 10) == 1  # from the start
-    assert rollout_start({"rollout_from_epoch": 2}, 10) == 21 and epoch_of(21, 10) == 2
-    assert rollout_start({"rollout_from": 1050}, 10) == 1050  # runs saved before the key: a step
-    with pytest.raises(ValueError):
-        rollout_start({"rollout_from_epoch": 1, "rollout_from": 1050}, 10)
+        expected = torch.stack([unroll(i, k) for i in starts])
+        target = torch.stack([emb[:, i + w + k - 1] for i in starts])
+        assert torch.allclose(term, F.mse_loss(expected, target), atol=1e-5)
+    assert rollout_terms(model, emb, z, steps=1, w=99) == []
+    rollout_terms(model, emb, z, steps=5, w=3)  # 3 + 5 = T: one start
+    for bad in [(6, 3), (2, 7)]:  # a window + its steps must fit in the clip
+        with pytest.raises(ValueError):
+            rollout_terms(model, emb, z, steps=bad[0], w=bad[1])
 
 
 @pytest.fixture
@@ -74,12 +72,32 @@ def tiny_wm_cfg(tmp_path):
         "pred_proj": {"input_dim": D, "hidden_dim": 32, "output_dim": D},
         "idm": {"dim": D, "z_dim": Z, "heads": 2},
     }
-    cfg["data"] |= {"processed_dir": str(tmp_path / "data"), "clip_len": 4}
-    cfg["loss"] |= {"rollout_steps": 2, "rollout_from_epoch": 1, "rollout_window": 2}
-    cfg["probe"] |= {"hands": None, "videos": 0}
-    cfg |= {"output_dir": str(tmp_path / "out"), "precision": "fp32", "batch_size": 4, "num_workers": 0,
+    cfg["data"] |= {"processed_dir": str(tmp_path / "data")}
+    cfg["loss"] |= {"rollout_steps": 2, "rollout_from": 5, "rollout_context": 2}
+    cfg |= {"clip_len": 4, "stride": 1, "output_dir": str(tmp_path / "out"), "precision": "fp32", "batch_size": 4, "num_workers": 0,
             "iterations": 6, "log_every": 2, "eval_every": 2, "save_every": 2}
     return cfg
+
+
+def test_validation_from_another_dataset(tiny_wm_cfg, tmp_path):
+    """data.val_dir: validation clips from another dataset's val split, refused if they are training videos"""
+    import shutil
+
+    from h2r.training.world_model import build_loaders
+
+    frames = Path(tiny_wm_cfg["data"]["processed_dir"]) / "frames"
+    other = tmp_path / "other" / "frames"
+    other.mkdir(parents=True)
+    rows = [{"video": f"other{i}.mp4", "frames": pq.read_table(frames / "val-00000.parquet")["frames"][0].as_py()}
+            for i in range(5)]
+    pq.write_table(pa.Table.from_pylist(rows), other / "val-00000.parquet")
+    cfg = tiny_wm_cfg | {"data": tiny_wm_cfg["data"] | {"val_dir": str(other.parent)}}
+    _, val, train_eval = build_loaders(cfg, torch.device("cpu"))
+    assert len(val.dataset) == 5 * 3 and len(list(train_eval.sampler)) == 15  # 5 videos x (6 - 4 + 1) clips
+
+    shutil.copy(frames / "train-00000.parquet", other / "val-00000.parquet")  # training videos as validation
+    with pytest.raises(ValueError, match="training videos"):
+        build_loaders(cfg, torch.device("cpu"))
 
 
 def test_train_world_model_and_resume(tiny_wm_cfg):
@@ -91,17 +109,32 @@ def test_train_world_model_and_resume(tiny_wm_cfg):
 
     from h2r.training.world_model import train
 
-    train(tiny_wm_cfg | {"iterations": 4})
+    train(tiny_wm_cfg | {"iterations": 4, "save_every": 1})  # checkpoints between the evaluations too
     run = next(Path(tiny_wm_cfg["output_dir"]).iterdir())
-    assert {"best.pt", "last.pt", "step-2.pt", "step-4.pt", "metrics.jsonl", "config.yaml"} <= {p.name for p in run.iterdir()}
+    assert {"best.pt", "last.pt", "metrics.jsonl", "config.yaml"} | {f"step-{i}.pt" for i in range(1, 5)} <= {p.name for p in run.iterdir()}
     assert [json.loads(line)["step"] for line in open(run / "metrics.jsonl")] == [2, 2, 4, 4]  # train and val lines
 
     with open(run / "metrics.jsonl", "a") as f:  # as if the run had logged step 5 then crashed before saving
         f.write(json.dumps({"step": 5, "loss/total": 0.0}) + "\n")
     saved = yaml.safe_load(open(run / "config.yaml"))
+    assert 0 < saved["compute"]["forward_gflops_per_clip"] < saved["compute"]["step_gflops_per_clip"]
+    assert saved["compute"]["total_flops"] == pytest.approx(saved["compute"]["step_gflops_per_clip"] * 1e9 * 4 * 4)  # batch, steps
+    assert any("system/eval_s" in json.loads(line) for line in open(run / "metrics.jsonl"))
+    assert saved["dataset"]["id"]
+    assert saved["model"]["predictor"]["num_frames"] == saved["clip_len"] - 1  # from the data, not the model config
     yaml.safe_dump(saved | {"iterations": 6}, open(run / "config.yaml", "w"))
     train({"resume": str(run)})
     lines = [json.loads(line) for line in open(run / "metrics.jsonl")]
     assert [line["step"] for line in lines] == [2, 2, 4, 4, 6, 6]
     assert torch.load(run / "last.pt", weights_only=False)["step"] == 6
-    assert any("loss/rollout_2" in line for line in lines if line["step"] == 6)  # k-step loss from epoch 1
+    assert not any("loss/rollout_2" in line for line in lines if line["step"] <= 4)
+    assert any("loss/rollout_2" in line for line in lines if line["step"] == 6)  # k-step loss from step 5
+    for line in (line for line in lines if "system/eval_s" in line):  # the same loss terms on both sides of the gap
+        val = {k.split("/", 1)[1] for k in line if k.startswith("val/")}
+        assert {"total", "tf", "kl", "sigreg"} <= val == {k.split("/", 1)[1] for k in line if k.startswith("train_eval/")}
+        assert ("rollout_2" in val) == (line["step"] == 6)
+
+    data = Path(tiny_wm_cfg["data"]["processed_dir"]) / "frames"
+    (data / "train-extra.parquet").write_bytes((data / "train-00000.parquet").read_bytes())
+    with pytest.raises(ValueError, match="dataset changed"):
+        train({"resume": str(run)})

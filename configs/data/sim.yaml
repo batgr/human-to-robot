@@ -1,7 +1,7 @@
-# robosuite episodes (batgre/h2r-sim-v3: Panda, this file): h2r data collect writes raw_dir, then h2r data extract and push as for any video folder.
+# Robosuite episodes. Reuse v3 recordings with: h2r data resplit --set source_dir=data/h2r-sim
 
-raw_dir: data/h2r-sim/raw/        # <robot>/<task>/<policy>/episode_<seed>/: <camera>.mp4, state.parquet, sim.parquet;
-processed_dir: data/h2r-sim/      # inside processed_dir, so that push and download carry the simulator states too
+raw_dir: data/h2r-sim-scene/raw/  # <robot>/<task>/<policy>/episode_<seed>/: <camera>.mp4, state.parquet, sim.parquet
+processed_dir: data/h2r-sim-scene/
 
 # collect
 robots: [Panda]                   # robosuite arms, same seeds for each (e.g. [Panda, Sawyer]); UR5e and Jaco need
@@ -46,7 +46,7 @@ fps: 4                            # = control_freq / frameskip: keeps every fram
 image_size: 224
 min_frames: 5
 actions: true                     # from state.parquet: end-effector deltas, as for DROID
-split_by: folder                  # the cameras of an episode stay in the same split
+split_by: scene                   # one split per (task, seed), shared across policies, cameras and robots
 
 split:
   val: 0.1
@@ -54,5 +54,5 @@ split:
   seed: 0
 
 shard_size: 250
-hf_repo: batgre/h2r-sim-v3      # v2: 500 scripted episodes, test 0.35 (A/C protocol); h2r-sim: older format
+hf_repo: batgre/h2r-sim-scene   # publication target; the historical folder split is batgre/h2r-sim-v3
 private: false

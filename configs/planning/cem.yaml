@@ -4,7 +4,8 @@ type: cem                         # random | scripted (the collection's policies
                                   # data, without replanning) | zero (action 0 at every step) | cem; the other types
                                   # ignore the keys below
 controller: outputs/ctrl-20h/ctrl-sim-20261106-012650  # its config.yaml gives the world model and its checkpoint
-context: 2                        # states given to the predictor, linked by the controller's z of the achieved actions
+history_size: 2                   # states given to the predictor (1 at the first step, then up to this), linked by the
+                                  # controller's z of the achieved actions; overrides the world model's
 horizon: 1                        # actions planned at each step; the first one is executed, then the CEM replans
 goal: dense                       # final: last recorded frame at every step
                                   # stages: recorded frame where reach is first met, then grasp, then the last frame,

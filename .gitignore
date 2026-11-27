@@ -17,3 +17,9 @@ wheels/
 .vscode/
 # Notebooks: local only
 notebooks/
+
+# Obsidian: per-user settings
+docs/.obsidian/
+# Obsidian: personal planning and daily notes, local only
+docs/Planning.md
+docs/Daily/

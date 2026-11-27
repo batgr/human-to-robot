@@ -1,18 +1,17 @@
-import itertools
 import re
 
 import torch
 import torch.nn.functional as F
 from einops import rearrange
 from torch.utils.data import DataLoader
+from h2r.data.artifacts import active_root, provenance
 from h2r.data.dataset import ClipDataset, shards
 from h2r.metrics.latent_actions import LatentActions
-from h2r.metrics.probe import HandProbe, MotionProbe
 from h2r.metrics.prediction import PredictionQuality, PredictorInternals, RolloutError
 from h2r.metrics.representation import RepresentationHealth
 from h2r.training.utils import (
     build_optimizer,
-    epoch_of,
+    flops,
     forever,
     log,
     open_run,
@@ -27,15 +26,18 @@ from h2r.training.utils import (
 )
 import time
 from pathlib import Path
+import pyarrow.parquet as pq
 import yaml
 from h2r.models.jepa import build_model
 from h2r.models.module import SIGReg
 
 
-def build_loaders(cfg, device):
-    clip_len = cfg["data"]["clip_len"]
-    root = cfg["data"]["processed_dir"]
-    ds_train = ClipDataset(root, "train", clip_len, cfg["data"].get("stride", 1))  # val: every start, comparable runs
+def build_loaders(cfg, device, root=None):
+    clip_len = cfg["clip_len"]
+    root = active_root(root or cfg["data"]["processed_dir"])
+    ds_train = ClipDataset(root, "train", clip_len, cfg["stride"])  # val: every start, comparable runs
+    if len(ds_train) < cfg["batch_size"]:
+        raise ValueError(f"{len(ds_train)} training clips in {root}: need a full batch of {cfg['batch_size']}")
     args = dict(
         batch_size=cfg["batch_size"],
         num_workers=cfg["num_workers"],
@@ -43,60 +45,86 @@ def build_loaders(cfg, device):
         persistent_workers=cfg["num_workers"] > 0,
     )
     train = DataLoader(ds_train, shuffle=True, drop_last=True, **args)
-    val = None
-    if shards(root, "val"):
-        ds_val = ClipDataset(root, "val", clip_len)
+    val = train_eval = None
+    val_root = validation_root(cfg, root)
+    if shards(val_root, "val"):
+        ds_val = ClipDataset(val_root, "val", clip_len)
+        if not len(ds_val):
+            raise ValueError(f"no validation clips of {clip_len} frames in {val_root}")
         order = torch.randperm(
             len(ds_val), generator=torch.Generator().manual_seed(0)
         ).tolist()
         val = DataLoader(ds_val, sampler=order, drop_last=False, **args)
-    return train, val
+        # as many training clips as validation clips, always the same: the loss terms in eval mode on both sides
+        subset = torch.randperm(len(ds_train), generator=torch.Generator().manual_seed(0))[: len(ds_val)].tolist()
+        train_eval = DataLoader(ds_train, sampler=subset, drop_last=False, **args)
+    return train, val, train_eval
 
 
-def rollout_start(loss, epoch_steps):
-    """First step of the k-step loss, teacher forcing only before: the first step of epoch loss.rollout_from_epoch,
-    or loss.rollout_from, a step, for runs saved before that key"""
-    epoch = loss.get("rollout_from_epoch")
-    if epoch is not None and "rollout_from" in loss:
-        raise ValueError("loss.rollout_from (a step, runs before rollout_from_epoch) and loss.rollout_from_epoch: give one")
-    return epoch * epoch_steps + 1 if epoch is not None else loss.get("rollout_from", 0)
+def validation_root(cfg, root):
+    """The dataset whose val split validates the run: data.val_dir (the same for several runs, e.g. on nested data
+    sizes) or the training dataset. Its validation videos must not be training videos"""
+    val_dir = cfg["data"].get("val_dir")
+    if not val_dir:
+        return root
+    val_root = active_root(val_dir)
+    videos = lambda r, split: {v for path in shards(r, split) for v in pq.read_table(path, columns=["video"])["video"].to_pylist()}
+    shared = videos(val_root, "val") & videos(root, "train")
+    if shared:
+        raise ValueError(f"{len(shared)} validation videos of {val_root} are training videos of {root}")
+    return val_root
 
 
 def train(cfg):
     if cfg["resume"]:
         run_dir = Path(cfg["resume"])
-        cfg = yaml.safe_load(open(run_dir / "config.yaml"))  # the run's own config
+        cfg = yaml.safe_load(open(run_dir / "config.yaml"))  
         cfg["resume"] = str(run_dir)
     device, autocast = setup(cfg)
     torch.set_float32_matmul_precision("high")
 
-    train_loader, val_loader = build_loaders(cfg, device)
+    root = active_root(cfg["data"]["processed_dir"])
+    dataset = provenance(root)
+    if cfg["resume"] and "dataset" in cfg and cfg["dataset"]["id"] != dataset["id"]:
+        raise ValueError("the dataset changed since this run was saved")
+    cfg = cfg | {"dataset": dataset}
+    if cfg["data"].get("val_dir"):
+        val_dataset = provenance(cfg["data"]["val_dir"])
+        if cfg["resume"] and "val_dataset" in cfg and cfg["val_dataset"]["id"] != val_dataset["id"]:
+            raise ValueError("the validation dataset changed since this run was saved")
+        cfg = cfg | {"val_dataset": val_dataset}
+    train_loader, val_loader, train_eval_loader = build_loaders(cfg, device, root)
     train_iter = forever(train_loader)
-    train_probe = list(itertools.islice(train_loader, 2))  # fixed training clips, for the overfitting gap
-    hands = cfg.get("probe", {}).get("hands")  # tracked hands of the validation videos: HandProbe at each validation
-    hand_probe = HandProbe(cfg["data"]["processed_dir"], hands, cfg["probe"]["frames"]) if hands else None
-    videos = cfg.get("probe", {}).get("videos")  # whole validation videos: MotionProbe at each validation
-    motion_probe = MotionProbe(cfg["data"]["processed_dir"], videos, hands) if videos and val_loader is not None else None
+    train_clips = next(iter(train_loader))  # fixed training batch, for gradient_shares
 
+    # one learned position per state the predictor reads: the clip_len - 1 states of a clip, set here so they never disagree
+    predictor = cfg["model"]["predictor"] | {"num_frames": cfg["clip_len"] - 1}
+    cfg = cfg | {"model": cfg["model"] | {"predictor": predictor}}
     model = build_model(cfg["model"]).to(device)
     sigreg = SIGReg().to(device)
     opt, sched = build_optimizer(model, cfg["optim"], cfg["iterations"])
 
-    best_metric = cfg.get("best_metric", "loss/total_val")  # runs saved before the key: the validation loss
-    start, best = 1, float("inf")  # lowest best_metric so far
+    best_metric = cfg.get("best_metric", "val/total")
+    start, best = 1, float("inf")  
     if cfg["resume"]:
         start, best = resume(run_dir, model, opt, sched, device)
+    clip = train_clips[:1].to("meta")
+    forward = flops(model, lambda m: m.predict((emb := m.encode(clip))[:, :-1], m.idm(emb)[0]))
+    step_flops = flops(model, lambda m: losses(m, SIGReg().to("meta"), m.encode(clip), cfg)["loss"].backward())
+    total = step_flops * cfg["batch_size"] * cfg["iterations"]  # rollout terms counted from the first step
+    cfg = cfg | {"compute": {"forward_gflops_per_clip": forward / 1e9, "step_gflops_per_clip": step_flops / 1e9,
+                             "total_flops": float(total)}}
     run_dir, wandb_run = open_run(cfg, cfg["resume"])
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"run: {run_dir} | device: {device} | trainable params: {n_params}")
+    print(f"per clip: {forward / 1e9:.1f} GFLOPs forward, {step_flops / 1e9:.1f} per training step | run: {total:.2e} FLOPs")
 
     model.train()
     sums, data_time, t0 = {}, 0.0, time.time()
     teacher_forcing = {**cfg, "loss": {**cfg["loss"], "rollout_steps": 1}}
     epoch_steps = len(train_loader)
-    rollout_from = rollout_start(cfg["loss"], epoch_steps)
-    if cfg["loss"]["rollout_steps"] > 1:
-        print(f"k-step loss from step {rollout_from} (epoch {epoch_of(rollout_from, epoch_steps)}), {epoch_steps} steps per epoch")
+    rollout_from = cfg["loss"]["rollout_from"]  # first step of the k-step loss
+    
 
     for step in range(start, cfg["iterations"] + 1):
         step_cfg = cfg if step >= rollout_from else teacher_forcing
@@ -106,7 +134,7 @@ def train(cfg):
         data_time += time.time() - t
 
         logging = step % cfg["log_every"] == 0
-        if logging:  # the weight matrices before the step, for the update ratios
+        if logging:  
             before = {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad and p.ndim == 2}
         out = train_step(model, sigreg, clip, opt, sched, step_cfg, autocast)
         for k, v in out.items():
@@ -116,7 +144,7 @@ def train(cfg):
             n = cfg["log_every"]
             metrics = train_metrics(sums, n, cfg, model, before) | progress(
                 sched, n, time.time() - t0, cfg["batch_size"], data_time, device
-            ) | {"system/epoch": epoch_of(step, epoch_steps)}
+            ) | {"system/epoch": (step - 1) // epoch_steps}
             log(run_dir, step, metrics, wandb_run)
             sums, data_time, t0 = {}, 0.0, time.time()
 
@@ -124,20 +152,17 @@ def train(cfg):
             t_eval = time.time()
             if val_loader is not None:
                 metrics = evaluate(model, sigreg, val_loader, step_cfg, device, autocast)
-                metrics["prediction/tf_over_persistence_train"] = train_fit(model, train_probe, device, autocast)
-                metrics |= gradient_shares(model, sigreg, train_probe[0].to(device), step_cfg, autocast)
-                if hand_probe is not None:
-                    metrics |= {f"probe/{k}": v for k, v in hand_probe.compute(model, device, autocast).items()}
-                if motion_probe is not None:
-                    metrics |= {f"motion_probe/{k}": v for k, v in motion_probe.compute(model, device, autocast).items()}
+                metrics |= evaluate_losses(model, sigreg, train_eval_loader, step_cfg, device, autocast, "train_eval")
+                metrics |= gradient_shares(model, sigreg, train_clips.to(device), step_cfg, autocast)
+                metrics["system/eval_s"] = time.time() - t_eval
                 log(run_dir, step, metrics, wandb_run)
                 if metrics[best_metric] < best:
                     best = metrics[best_metric]
                     save_checkpoint(run_dir / "best.pt", model=trainable_state(model), step=step, **{best_metric: best})
-            if cfg.get("save_every") and step % cfg["save_every"] == 0:  # to probe the run over training afterwards
-                save_checkpoint(run_dir / f"step-{step}.pt", model=trainable_state(model), step=step)
             save_last(run_dir, model, opt, sched, step, best)
             t0 += time.time() - t_eval
+        if cfg.get("save_every") and step % cfg["save_every"] == 0:  # to probe the run over training, evaluated or not
+            save_checkpoint(run_dir / f"step-{step}.pt", model=trainable_state(model), step=step)
 
     if wandb_run is not None:
         wandb_run.finish()
@@ -170,10 +195,10 @@ def evaluate(model, sigreg, loader, cfg, device, autocast):
         RepresentationHealth(),
         PredictionQuality(),
         PredictorInternals(),
-        RolloutError(),
+        RolloutError(cfg["loss"]["rollout_context"]),
         LatentActions(),
     )
-    loss, n = 0.0, 0
+    terms, n = {}, 0
     for clip in loader:
         clip = clip.to(device, non_blocking=True)
         with autocast:
@@ -186,7 +211,7 @@ def evaluate(model, sigreg, loader, cfg, device, autocast):
             internals.update(model, emb, z)
             rollout.update(model, emb, z)
             latent.update(model, emb, z, pred, out["kl"])
-        loss += out["loss"].item() * len(clip)
+        add_terms(terms, out, len(clip))
         n += len(clip)
     model.train()
     groups = {
@@ -196,27 +221,10 @@ def evaluate(model, sigreg, loader, cfg, device, autocast):
         "rollout": rollout,
         "latent_action": latent,
     }
-    metrics = {"loss/total_val": loss / n}
+    metrics = loss_metrics(terms, n, "val")
     for name, group in groups.items():
         metrics |= {f"{name}/{k}": v for k, v in group.compute().items()}
     return metrics
-
-
-@torch.no_grad()
-def train_fit(model, batches, device, autocast):
-    """tf / persistence on fixed training clips, in eval mode as the validation: the gap between the two is the
-    overfitting"""
-    model.eval()
-    err = pers = 0.0
-    for clip in batches:
-        with autocast:
-            emb = model.encode(clip.to(device, non_blocking=True))
-            pred = model.predict(emb[:, :-1], model.idm(emb)[0])
-        target = emb[:, 1:].float()
-        err += (pred.float() - target).pow(2).mean()
-        pers += (emb[:, :-1].float() - target).pow(2).mean()
-    model.train()
-    return float(err / pers)
 
 
 def layer_of(name):
@@ -266,6 +274,32 @@ def gradient_shares(model, sigreg, clip, cfg, autocast):
     return metrics
 
 
+def add_terms(sums, out, n):
+    """Accumulate the loss terms of a batch of n clips (outputs of losses)"""
+    for k, v in out.items():
+        sums[k] = sums.get(k, 0.0) + v.item() * n
+
+
+def loss_metrics(sums, n, prefix):
+    """Mean loss terms -> {prefix/total, prefix/tf, prefix/kl, prefix/sigreg, prefix/rollout_k}, unweighted"""
+    return {f"{prefix}/{'total' if k == 'loss' else k}": v / n for k, v in sums.items()}
+
+
+@torch.no_grad()
+def evaluate_losses(model, sigreg, loader, cfg, device, autocast, prefix):
+    """The training loss terms in eval mode (z = mu, BatchNorm running statistics), as on validation: on a fixed subset of
+    training clips, the train side of the train / validation gap"""
+    model.eval()
+    sums, n = {}, 0
+    for clip in loader:
+        clip = clip.to(device, non_blocking=True)
+        with autocast:
+            add_terms(sums, losses(model, sigreg, model.encode(clip), cfg), len(clip))
+        n += len(clip)
+    model.train()
+    return loss_metrics(sums, n, prefix)
+
+
 def train_step(model, sigreg, clip, opt, sched, cfg, autocast):
     """One optimizer step on a batch of clips -> the loss terms and the gradient norms (optimizer_step)"""
     with autocast:
@@ -282,7 +316,7 @@ def losses(model, sigreg, emb, cfg):
 
     distance = F.l1_loss if cfg["loss"].get("prediction") == "l1" else F.mse_loss
     tf = distance(pred.float(), emb[:, 1:].float())  # every transition of the clip
-    rollout = rollout_terms(model, emb, z, cfg["loss"]["rollout_steps"], cfg["loss"]["rollout_window"], distance)
+    rollout = rollout_terms(model, emb, z, cfg["loss"]["rollout_steps"], cfg["loss"]["rollout_context"], distance)
 
     sig = sigreg(rearrange(emb.float(), "b t d -> t b d"))  # per frame across clips
 
@@ -294,44 +328,25 @@ def losses(model, sigreg, emb, cfg):
 
 
 def rollout_terms(model, emb, z, steps, w, distance=F.mse_loss):
-    """The k-step loss of JEPA-WM (Terver et al. 2025): L_k = error on a state predicted after k predictor steps from
-    real states, for k = 2..steps (L_1 is tf). Each step reads the previous predictions detached (last-gradient only)
-    in a window of w states (W_t), as at planning time; every state of the clip is a target once per k, so every
-    initial context length is used (the paper samples one at random).
+    """Rollout with a sliding window: every w consecutive real states of the clip, followed by at least steps states, start
+    a rollout (T - w - steps + 1 starts). Each step predicts the next state, then the window slides: the oldest state
+    leaves, the prediction enters, detached (last-gradient only, Terver et al. 2025). L_k = error on the state predicted
+    at step k, k = 2..steps (L_1 is tf).
     emb: (B, T, D), z: (B, T-1, z_dim) the latent actions of the true transitions, distance: mse or l1, as tf
     """
+    if steps == 1:
+        return []
     T = emb.size(1)
-    assert w < T, f"rollout_window {w} needs clips of more than {w} frames"
-    depth = [
-        emb
-    ]  # depth[d][:, p]: state p after d steps from the real state p - d, detached (d = 0: real)
+    if w + steps > T:
+        raise ValueError(f"rollout_context {w} + rollout_steps {steps} > clip_len {T}")
+    starts = range(T - w - steps + 1)
+    ctx = torch.cat([emb[:, i : i + w] for i in starts])  # (B * starts, w, D)
     terms = []
-    for k in range(1, steps + 1 if steps > 1 else 1):
-        ctx, lat, read = [], [], []
-        for j in range(k, T):  # target j, start j - k
-            a = max(
-                0, j - w
-            )  # window a..a+w-1; when j < w the causal mask hides the states after j - 1
-            ctx.append(
-                torch.stack(
-                    [
-                        depth[p - j + k][:, p] if j - k < p < j else emb[:, p]
-                        for p in range(a, a + w)
-                    ],
-                    dim=1,
-                )
-            )
-            lat.append(z[:, a : a + w])
-            read.append(j - 1 - a)  # output that predicts state j
-        out = model.predict(torch.cat(ctx), torch.cat(lat)).unflatten(
-            0, (len(read), -1)
-        )
-        pred = torch.stack(
-            [out[i, :, r] for i, r in enumerate(read)], dim=1
-        )  # (B, T-k, D)
+    for k in range(1, steps + 1):
+        lat = torch.cat([z[:, i + k - 1 : i + k - 1 + w] for i in starts])
+        pred = model.predict(ctx, lat)[:, -1]
         if k > 1:
-            terms.append(distance(pred.float(), emb[:, k:].float()))
-        depth.append(
-            torch.cat([emb[:, :k], pred], dim=1).detach()
-        )  # positions < k never read at depth k
+            target = torch.cat([emb[:, i + w + k - 1] for i in starts])
+            terms.append(distance(pred.float(), target.float()))
+        ctx = torch.cat([ctx[:, 1:], pred[:, None].detach()], dim=1)
     return terms

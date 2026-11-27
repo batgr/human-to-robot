@@ -83,13 +83,21 @@ uv sync
 # frame shards from a folder of videos (configs/data/config.yaml); our SSv2 copy on the Hub is private (licence)
 uv run h2r data extract --set raw_dir=data/raw/ processed_dir=data/processed/
 
-# world model, current recipe: 20,000 steps, 2-step rollout loss from epoch 1, β 3e-4
+# world model, current recipe: 20,000 steps, 2-step rollout loss from step 1050, β 3e-4
 uv run h2r train wm --set name=<run> data.processed_dir=data/processed/ \
-    loss.rollout_steps=2 loss.rollout_from_epoch=1 loss.beta=0.0003 iterations=20000
+    loss.rollout_steps=2 loss.rollout_from=1050 loss.beta=0.0003 iterations=20000
 
 # controller (robot action -> z) on the simulated episodes, public: batgre/h2r-sim-v3
 uv run h2r train controller --set world_model=outputs/<run> data.root=data/h2r-sim/ data.hf_repo=batgre/h2r-sim-v3
 
+# evaluate on unseen scenes: repartition the same recordings, then train a fresh controller
+uv run h2r data resplit --set source_dir=data/h2r-sim/
+uv run h2r train controller --set world_model=outputs/<run> data.root=data/h2r-sim-scene/ data.hf_repo=null
+uv run h2r plan offline --set controller=outputs/<scene-controller-run> root=data/h2r-sim-scene/
+
 # closed-loop planning in robosuite Lift, dense subgoals t+1
-uv run h2r plan run --set policy.controller=outputs/<controller run> policy.goal=dense policy.k=1 policy.horizon=1
+uv run h2r plan run --set policy.controller=outputs/<scene-controller-run> episodes.root=data/h2r-sim-scene/ \
+    policy.goal=dense policy.k=1 policy.horizon=1
 ```
+
+`data extract` and `data resplit` save the effective config and per-shard checksums. The current files are exposed under the usual dataset paths. Earlier versions live in `.h2r/` so an interrupted rebuild or an existing reader can keep its version. Repeating `fetch(...)` checks the saved selection and repairs missing or damaged shards at its recorded Hub commit. For a new selection, `revision=` accepts a specific commit.
