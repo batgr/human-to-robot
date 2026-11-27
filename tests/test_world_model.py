@@ -94,8 +94,8 @@ def test_validation_from_another_dataset(tiny_wm_cfg, tmp_path):
             for i in range(5)]
     pq.write_table(pa.Table.from_pylist(rows), other / "val-00000.parquet")
     cfg = tiny_wm_cfg | {"data": tiny_wm_cfg["data"] | {"val_dir": str(other.parent)}}
-    _, val, train_eval = build_loaders(cfg, torch.device("cpu"))
-    assert len(val.dataset) == 5 * 3 and len(list(train_eval.sampler)) == 15  # 5 videos x (6 - 4 + 1) clips
+    _, val = build_loaders(cfg, torch.device("cpu"))
+    assert len(val.dataset) == 5 * 3  # 5 videos x (6 - 4 + 1) clips
 
     shutil.copy(frames / "train-00000.parquet", other / "val-00000.parquet")  # training videos as validation
     with pytest.raises(ValueError, match="training videos"):
@@ -131,9 +131,9 @@ def test_train_world_model_and_resume(tiny_wm_cfg):
     assert torch.load(run / "last.pt", weights_only=False)["step"] == 6
     assert not any("loss/rollout_2" in line for line in lines if line["step"] <= 4)
     assert any("loss/rollout_2" in line for line in lines if line["step"] == 6)  # k-step loss from step 5
-    for line in (line for line in lines if "system/eval_s" in line):  # the same loss terms on both sides of the gap
+    for line in (line for line in lines if "system/eval_s" in line):
         val = {k.split("/", 1)[1] for k in line if k.startswith("val/")}
-        assert {"total", "tf", "kl", "sigreg"} <= val == {k.split("/", 1)[1] for k in line if k.startswith("train_eval/")}
+        assert {"total", "tf", "kl", "sigreg"} <= val
         assert ("rollout_2" in val) == (line["step"] == 6)
 
     data = Path(tiny_wm_cfg["data"]["processed_dir"]) / "frames"

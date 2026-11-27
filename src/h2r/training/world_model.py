@@ -48,7 +48,7 @@ def build_loaders(cfg, device, root=None):
         persistent_workers=cfg["num_workers"] > 0,
     )
     train = DataLoader(ds_train, sampler=EpochSampler(len(ds_train), cfg["batch_size"], cfg["seed"]), drop_last=True, **args)
-    val = train_eval = None
+    val = None
     val_root = validation_root(cfg, root)
     if shards(val_root, "val"):
         ds_val = ClipDataset(val_root, "val", clip_len)
@@ -58,10 +58,7 @@ def build_loaders(cfg, device, root=None):
             len(ds_val), generator=torch.Generator().manual_seed(0)
         ).tolist()
         val = DataLoader(ds_val, sampler=order, drop_last=False, **args)
-        # as many training clips as validation clips, always the same: the loss terms in eval mode on both sides
-        subset = torch.randperm(len(ds_train), generator=torch.Generator().manual_seed(0))[: len(ds_val)].tolist()
-        train_eval = DataLoader(ds_train, sampler=subset, drop_last=False, **args)
-    return train, val, train_eval
+    return train, val
 
 
 def validation_root(cfg, root):
@@ -96,7 +93,7 @@ def train(cfg):
         if cfg["resume"] and "val_dataset" in cfg and cfg["val_dataset"]["id"] != val_dataset["id"]:
             raise ValueError("the validation dataset changed since this run was saved")
         cfg = cfg | {"val_dataset": val_dataset}
-    train_loader, val_loader, train_eval_loader = build_loaders(cfg, device, root)
+    train_loader, val_loader = build_loaders(cfg, device, root)
     train_clips = next(iter(train_loader))  # fixed training batch (the first of epoch 0), for gradient_shares
 
     # one learned position per state the predictor reads: the clip_len - 1 states of a clip, set here so they never disagree
@@ -158,7 +155,6 @@ def train(cfg):
             training_rng = rng_state()  # validation draws must not change the training's: same run, evaluated or not
             if val_loader is not None:
                 metrics = evaluate(model, sigreg, val_loader, step_cfg, device, autocast)
-                metrics |= evaluate_losses(model, sigreg, train_eval_loader, step_cfg, device, autocast, "train_eval")
                 metrics |= gradient_shares(model, sigreg, train_clips.to(device), step_cfg, autocast)
                 metrics["system/eval_s"] = time.time() - t_eval
                 log(run_dir, step, metrics, wandb_run)
@@ -294,21 +290,6 @@ def add_terms(sums, out, n):
 def loss_metrics(sums, n, prefix):
     """Mean loss terms -> {prefix/total, prefix/tf, prefix/kl, prefix/sigreg, prefix/rollout_k}, unweighted"""
     return {f"{prefix}/{'total' if k == 'loss' else k}": v / n for k, v in sums.items()}
-
-
-@torch.no_grad()
-def evaluate_losses(model, sigreg, loader, cfg, device, autocast, prefix):
-    """The training loss terms in eval mode (z = mu, BatchNorm running statistics), as on validation: on a fixed subset of
-    training clips, the train side of the train / validation gap"""
-    model.eval()
-    sums, n = {}, 0
-    for clip in loader:
-        clip = clip.to(device, non_blocking=True)
-        with autocast:
-            add_terms(sums, losses(model, sigreg, model.encode(clip), cfg), len(clip))
-        n += len(clip)
-    model.train()
-    return loss_metrics(sums, n, prefix)
 
 
 def train_step(model, sigreg, clip, opt, sched, cfg, autocast):
