@@ -1,4 +1,3 @@
-import contextlib
 from pathlib import Path
 
 import pyarrow as pa
@@ -140,22 +139,6 @@ def test_train_world_model_and_resume(tiny_wm_cfg):
     (data / "train-extra.parquet").write_bytes((data / "train-00000.parquet").read_bytes())
     with pytest.raises(ValueError, match="dataset changed"):
         train({"resume": str(run)})
-
-
-def test_gradient_shares_leaves_batchnorm_statistics_alone(tiny_wm_cfg):
-    """The diagnostic runs in train mode right before best.pt / last.pt are written: it must not move the running stats"""
-    from h2r.models.jepa import build_model
-    from h2r.models.module import SIGReg
-    from h2r.training.world_model import gradient_shares
-
-    cfg = tiny_wm_cfg
-    model = build_model(cfg["model"] | {"predictor": cfg["model"]["predictor"] | {"num_frames": cfg["clip_len"] - 1}})
-    before = {n: b.clone() for n, b in model.named_buffers()}
-    assert any("running_mean" in n for n in before)
-    gradient_shares(model.train(), SIGReg(), torch.randint(0, 256, (4, cfg["clip_len"], 3, 28, 28)).float(), cfg,
-                    contextlib.nullcontext())
-    for n, b in model.named_buffers():
-        assert torch.equal(b, before[n]), n
 
 
 def test_resume_replays_the_batches_of_an_uninterrupted_run(tiny_wm_cfg):

@@ -1,5 +1,3 @@
-import re
-
 import torch
 import torch.nn.functional as F
 from einops import rearrange
@@ -94,7 +92,7 @@ def train(cfg):
             raise ValueError("the validation dataset changed since this run was saved")
         cfg = cfg | {"val_dataset": val_dataset}
     train_loader, val_loader = build_loaders(cfg, device, root)
-    train_clips = next(iter(train_loader))  # fixed training batch (the first of epoch 0), for gradient_shares
+    train_clips = next(iter(train_loader))  # a training batch, for the FLOPs count (here: same draws as earlier runs)
 
     # one learned position per state the predictor reads: the clip_len - 1 states of a clip, set here so they never disagree
     predictor = cfg["model"]["predictor"] | {"num_frames": cfg["clip_len"] - 1}
@@ -155,7 +153,6 @@ def train(cfg):
             training_rng = rng_state()  # validation draws must not change the training's: same run, evaluated or not
             if val_loader is not None:
                 metrics = evaluate(model, sigreg, val_loader, step_cfg, device, autocast)
-                metrics |= gradient_shares(model, sigreg, train_clips.to(device), step_cfg, autocast)
                 metrics["system/eval_s"] = time.time() - t_eval
                 log(run_dir, step, metrics, wandb_run)
                 if metrics[best_metric] < best:
@@ -227,57 +224,6 @@ def evaluate(model, sigreg, loader, cfg, device, autocast):
     metrics = loss_metrics(terms, n, "val")
     for name, group in groups.items():
         metrics |= {f"{name}/{k}": v for k, v in group.compute().items()}
-    return metrics
-
-
-def layer_of(name):
-    """Encoder or projector parameter -> its layer: embeddings, block_1..block_L, final_norm, projector"""
-    if name.startswith("projector"):
-        return "projector"
-    block = re.search(r"\.layers?\.(\d+)\.", name)  # transformers 5: model.layers.i, 4: model.encoder.layer.i
-    if block:
-        return f"block_{int(block.group(1)) + 1}"
-    return "embeddings" if "embeddings" in name else "final_norm"
-
-
-def gradient_shares(model, sigreg, clip, cfg, autocast):
-    """Which loss term moves the encoder and the projector, on one training batch (where.ipynb part 5: SIGReg gave 92 %
-    of the encoder's gradient on the long CLS run, 100 % on patch16, tf opposed to it):
-    - share_tf_<layer>: <g_pred, g> / |g|^2, g_pred the gradient of the prediction terms (tf and the rollout terms),
-      g that of the whole loss; the shares of prediction, SIGReg and KL sum to 1, so SIGReg's is about 1 - this;
-    - cos_tf_sigreg: cosine of the two gradients over the whole encoder (< 0: they pull against each other);
-    - norm_tf, norm_sigreg: their norms over the whole encoder (weighted terms, before clipping).
-    Adam rescales each parameter: the norms are not the update sizes, the shares give its direction."""
-    named = [(n, p) for n, p in model.named_parameters() if p.requires_grad and n.startswith(("encoder", "projector"))]
-    buffers = {n: b.clone() for n, b in model.named_buffers()}  # this train-mode pass must not move BatchNorm's statistics
-    with autocast:
-        out = losses(model, sigreg, model.encode(clip), cfg)
-    terms = {
-        "tf": out["tf"] + sum(v for k, v in out.items() if k.startswith("rollout")),
-        "sigreg": cfg["loss"]["sigreg"] * out["sigreg"],
-        "kl": cfg["loss"]["beta"] * out["kl"],
-    }
-    grads = {}
-    for i, (k, term) in enumerate(terms.items()):
-        g = torch.autograd.grad(term, [p for _, p in named], retain_graph=i < len(terms) - 1, allow_unused=True)
-        grads[k] = [torch.zeros_like(p).flatten() if gi is None else gi.flatten() for gi, (_, p) in zip(g, named)]
-    layers = {}
-    for i, (n, _) in enumerate(named):
-        layers.setdefault(layer_of(n), []).append(i)
-    if any(n.startswith("encoder") for n, _ in named):
-        layers["encoder"] = [i for i, (n, _) in enumerate(named) if n.startswith("encoder")]
-    metrics = {}
-    for layer, idx in layers.items():
-        g = {k: torch.cat([v[i] for i in idx]).float() for k, v in grads.items()}
-        total = sum(g.values())
-        metrics[f"grads/share_tf_{layer}"] = float(g["tf"] @ total / total.square().sum().clamp_min(1e-30))
-    if "encoder" in layers:
-        g = {k: torch.cat([v[i] for i in layers["encoder"]]).float() for k, v in grads.items()}
-        metrics["grads/cos_tf_sigreg"] = float(F.cosine_similarity(g["tf"], g["sigreg"], dim=0))
-        metrics["grads/norm_tf"], metrics["grads/norm_sigreg"] = float(g["tf"].norm()), float(g["sigreg"].norm())
-    with torch.no_grad():
-        for n, b in model.named_buffers():
-            b.copy_(buffers[n])
     return metrics
 
 
